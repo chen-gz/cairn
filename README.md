@@ -71,5 +71,9 @@ All `/accounts/{name}/...` routes also accept `?account=<name>` on the non-prefi
 
 ## Limitations
 
-- Not yet implemented: composing/replying/forwarding, attachment downloads, inline `cid:` images, raw `.eml` export, bulk actions, and non-UTF-8 charset transcoding.
+- Not yet implemented: forwarding, attachment downloads, inline `cid:` images, raw `.eml` export, bulk actions, and CJK legacy charset transcoding (ISO-8859-1 / Windows-1252 are converted to UTF-8; unknown invalid bytes fall back to `U+FFFD`).
 - `src/mime.zig` extracts attachment metadata (`filename`, `content_type`, `size`) without returning binary payloads.
+
+## License
+
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`).

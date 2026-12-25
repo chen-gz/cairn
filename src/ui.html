@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>cairn</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231e3a8a'/%3E%3Cstop offset='100%25' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Crect x='12' y='6.5' width='8' height='4.8' rx='2.4' fill='%2393c5fd'/%3E%3Crect x='9.5' y='12.6' width='13' height='5.4' rx='2.7' fill='%23e0e7ff'/%3E%3Crect x='6.5' y='19.3' width='19' height='6.2' rx='3.1' fill='%23ffffff'/%3E%3C/svg%3E" />
 <style>
   :root {
     --bg: #f6f7f9;
@@ -112,10 +113,31 @@
     gap: 6px;
   }
   .brand {
-    font-weight: 700;
-    font-size: 15px;
-    letter-spacing: -0.01em;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 650;
+    font-size: 16px;
+    letter-spacing: -0.025em;
+    color: var(--text);
     white-space: nowrap;
+    line-height: 1;
+  }
+  .brand-mark {
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
+    border-radius: 6px;
+    box-shadow: 0 1px 2px rgba(30, 58, 138, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  }
+  .brand-text {
+    background: linear-gradient(135deg, var(--text) 30%, var(--accent) 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: var(--text);
+  }
+  @supports (-webkit-background-clip: text) or (background-clip: text) {
+    .brand-text { color: transparent; }
   }
   .sidebar-actions { display: flex; gap: 6px; align-items: center; flex-wrap: nowrap; }
   .sidebar-actions button { padding: 4px 8px; font-size: 12px; white-space: nowrap; }
@@ -535,14 +557,30 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 6px 10px;
+    gap: 10px;
+    padding: 6px 8px 6px 12px;
     margin-bottom: 10px;
-    border-radius: 6px;
-    border: 1px solid var(--border);
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
     background: var(--accent-soft);
     font-size: 12px;
-    color: var(--text);
+    color: var(--muted);
+  }
+  .compose-autosave-bar[hidden] { display: none; }
+  .autosave-discard-btn {
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 500;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .autosave-discard-btn:hover:not(:disabled) {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+    background: color-mix(in srgb, var(--danger) 10%, transparent);
   }
   .compose-row {
     display: grid;
@@ -678,7 +716,21 @@
   <aside id="sidebarPane" class="pane sidebar">
     <div class="sidebar-header">
       <div class="sidebar-brand-row">
-        <span class="brand">cairn</span>
+        <span class="brand" aria-label="cairn">
+          <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+            <defs>
+              <linearGradient id="cairnMarkGrad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#1e3a8a" />
+                <stop offset="100%" stop-color="#2563eb" />
+              </linearGradient>
+            </defs>
+            <rect width="32" height="32" rx="8" fill="url(#cairnMarkGrad)" />
+            <rect x="12" y="6.5" width="8" height="4.8" rx="2.4" fill="#93c5fd" />
+            <rect x="9.5" y="12.6" width="13" height="5.4" rx="2.7" fill="#e0e7ff" />
+            <rect x="6.5" y="19.3" width="19" height="6.2" rx="3.1" fill="#ffffff" />
+          </svg>
+          <span class="brand-text">cairn</span>
+        </span>
         <button id="helpBtn" title="Keyboard shortcuts (?)" style="padding:2px 7px;font-size:12px;">?</button>
       </div>
       <div class="sidebar-actions">
@@ -769,7 +821,7 @@
     <div class="modal-body">
       <div id="composeAutosaveBar" class="compose-autosave-bar" hidden>
         <span id="composeAutosaveMsg"></span>
-        <button id="discardAutosaveBtn" type="button">Discard</button>
+        <button id="discardAutosaveBtn" class="autosave-discard-btn" type="button">Discard</button>
       </div>
       <div class="compose-form">
         <div class="compose-row">
