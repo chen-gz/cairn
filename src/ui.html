@@ -1,0 +1,2833 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>cairn</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --sidebar: #f0f2f5;
+    --border: #e1e4e8;
+    --text: #181a1f;
+    --muted: #5f6672;
+    --accent: #2563eb;
+    --accent-soft: #e8f0fe;
+    --unread: #2563eb;
+    --hover: #f3f5f8;
+    --danger: #dc2626;
+    --ok: #16a34a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115;
+      --panel: #161920;
+      --sidebar: #11141a;
+      --border: #262b36;
+      --text: #e6e9ef;
+      --muted: #939aa8;
+      --accent: #60a5fa;
+      --accent-soft: #1d2a42;
+      --unread: #60a5fa;
+      --hover: #1c212b;
+      --danger: #f87171;
+      --ok: #4ade80;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: 14px;
+    color: var(--text);
+    background: var(--bg);
+  }
+  .app {
+    --sidebar-w: 230px;
+    --list-w: 340px;
+    display: grid;
+    grid-template-columns: var(--sidebar-w) 4px var(--list-w) 4px 1fr;
+    height: 100vh;
+    overflow: hidden;
+  }
+  .app.sidebar-hidden {
+    grid-template-columns: var(--list-w) 4px 1fr;
+  }
+  .app.sidebar-hidden .sidebar,
+  .app.sidebar-hidden #sidebarResizer {
+    display: none;
+  }
+  .resizer {
+    cursor: col-resize;
+    background: var(--border);
+    transition: background 0.12s;
+    position: relative;
+    z-index: 5;
+  }
+  .resizer:hover,
+  .resizer.dragging {
+    background: var(--accent);
+  }
+  body.resizing {
+    cursor: col-resize;
+    user-select: none;
+  }
+  body.resizing iframe {
+    pointer-events: none;
+  }
+  .pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    box-shadow: inset 0 2px 0 transparent;
+    transition: box-shadow 0.12s;
+  }
+  .sidebar-toggle-btn {
+    padding: 2px 6px;
+    font-size: 13px;
+    line-height: 1.2;
+    flex-shrink: 0;
+  }
+  .pane.focused {
+    box-shadow: inset 0 2px 0 var(--accent);
+  }
+  .pane:last-child { border-right: none; }
+  .sidebar { background: var(--sidebar); }
+  .list-pane { background: var(--panel); }
+  .reader-pane { background: var(--panel); }
+
+  .sidebar-header {
+    padding: 12px 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .sidebar-brand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .brand {
+    font-weight: 700;
+    font-size: 15px;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+  .sidebar-actions { display: flex; gap: 6px; align-items: center; flex-wrap: nowrap; }
+  .sidebar-actions button { padding: 4px 8px; font-size: 12px; white-space: nowrap; }
+  button {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 10px;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover:not(:disabled) { background: var(--hover); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.primary {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+  }
+  button.primary:hover:not(:disabled) { opacity: 0.9; background: var(--accent); }
+  button.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .section-label {
+    padding: 10px 14px 4px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .accounts, .mailboxes {
+    padding: 0 8px 8px;
+    overflow-y: auto;
+  }
+  .mailboxes { flex: 1; }
+  .nav-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    text-align: left;
+    border: none;
+    background: transparent;
+    padding: 7px 10px;
+    border-radius: 7px;
+    margin-bottom: 2px;
+    color: var(--text);
+  }
+  .nav-item:hover { background: var(--hover); }
+  .nav-item.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .nav-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .badge {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--border);
+    color: var(--muted);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .badge.unread {
+    background: var(--unread);
+    color: #fff;
+  }
+  .status-bar {
+    padding: 8px 14px;
+    font-size: 12px;
+    color: var(--muted);
+    border-top: 1px solid var(--border);
+    min-height: 32px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .status-bar.ok { color: var(--ok); }
+  .status-bar.err { color: var(--danger); }
+
+  .list-header {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .list-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .list-title {
+    font-weight: 600;
+    font-size: 15px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .auto-read-btn {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--muted);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .auto-read-btn.on {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: var(--accent);
+  }
+  .auto-read-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .list-meta { font-size: 12px; color: var(--muted); flex-shrink: 0; }
+  .search-input {
+    width: 100%;
+    padding: 6px 10px;
+    font: inherit;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--text);
+    outline: none;
+  }
+  .search-input:focus { border-color: var(--accent); }
+  .search-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .scope-select {
+    font: inherit;
+    font-size: 12px;
+    padding: 5px 6px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--text);
+    flex-shrink: 0;
+  }
+  .email-list {
+    flex: 1;
+    overflow-y: auto;
+  }
+  .email-row {
+    display: block;
+    width: 100%;
+    text-align: left;
+    border: none;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    background: transparent;
+    padding: 11px 14px;
+    cursor: pointer;
+  }
+  .email-row:hover { background: var(--hover); }
+  .email-row.active {
+    background: var(--accent-soft);
+    color: var(--text);
+    font-weight: 400;
+  }
+  .row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 3px;
+  }
+  .row-sender {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: 13px;
+  }
+  .row-sender-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .email-row.unread .row-sender-text,
+  .email-row.unread .row-subject {
+    font-weight: 700;
+  }
+  .unread-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--unread);
+    flex-shrink: 0;
+  }
+  .row-date { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+  .row-subject {
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .row-meta {
+    margin-top: 3px;
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    gap: 8px;
+  }
+  .pagination {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .reader-header {
+    padding: 16px 20px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .reader-subject {
+    margin: 0 0 10px;
+    font-size: 19px;
+    font-weight: 700;
+    line-height: 1.3;
+    word-break: break-word;
+  }
+  .meta-grid {
+    display: grid;
+    grid-template-columns: 56px 1fr;
+    gap: 3px 10px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .meta-val { color: var(--text); word-break: break-word; }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 12px;
+    flex-wrap: wrap;
+  }
+  .pills { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .pill {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .reader-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .html-frame {
+    width: 100%;
+    height: 100%;
+    border: none;
+    background: #fff;
+  }
+  .text-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 22px;
+    margin: 0;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+    line-height: 1.55;
+  }
+  .empty {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted);
+    padding: 24px;
+    text-align: center;
+  }
+  .sidebar-actions { display: flex; gap: 6px; align-items: center; }
+  .danger-btn { color: var(--danger); border-color: var(--danger); }
+  .danger-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+  .move-select {
+    font: inherit;
+    font-size: 12px;
+    padding: 4px 6px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--text);
+    max-width: 150px;
+  }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+    padding: 16px;
+  }
+  .modal-backdrop[hidden] { display: none; }
+  .modal {
+    width: min(640px, 100%);
+    max-height: 80vh;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+  }
+  .modal-header {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .modal-title { font-weight: 700; font-size: 15px; }
+  .modal-body { padding: 14px 18px; overflow-y: auto; flex: 1; }
+  .modal-footer {
+    padding: 10px 18px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .queue-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 8px;
+    background: var(--bg);
+  }
+  .queue-info { min-width: 0; flex: 1; }
+  .queue-kind { font-weight: 600; font-size: 12px; color: var(--accent); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .queue-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .queue-badge.del {
+    background: color-mix(in srgb, var(--danger) 14%, transparent);
+    color: var(--danger);
+  }
+  .queue-badge.seen {
+    background: color-mix(in srgb, var(--ok) 15%, transparent);
+    color: var(--ok);
+  }
+  .queue-badge.unseen {
+    background: var(--border);
+    color: var(--muted);
+  }
+  .queue-sub { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .queue-sub.clickable { cursor: pointer; color: var(--text); }
+  .queue-sub.clickable:hover { color: var(--accent); text-decoration: underline; }
+  .queue-preview-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+  .queue-preview-body {
+    margin-top: 12px;
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+    max-height: 52vh;
+    overflow: auto;
+  }
+  .compose-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .compose-autosave-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    margin-bottom: 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--accent-soft);
+    font-size: 12px;
+    color: var(--text);
+  }
+  .compose-row {
+    display: grid;
+    grid-template-columns: 62px 1fr;
+    gap: 8px;
+    align-items: center;
+  }
+  .compose-row label {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .compose-input, .compose-textarea {
+    width: 100%;
+    font: inherit;
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--text);
+    outline: none;
+  }
+  .compose-input:focus, .compose-textarea:focus {
+    border-color: var(--accent);
+  }
+  .compose-textarea {
+    min-height: 220px;
+    resize: vertical;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .shortcut-sections {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px 22px;
+  }
+  @media (max-width: 600px) {
+    .shortcut-sections { grid-template-columns: 1fr; }
+  }
+  .shortcut-group-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    margin: 0 0 8px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--border);
+  }
+  .shortcut-grid {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 8px 16px;
+    font-size: 13px;
+    align-items: center;
+  }
+  kbd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .queue-meta { font-size: 11px; color: var(--muted); }
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 200;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    max-width: min(460px, calc(100vw - 40px));
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: var(--text);
+    color: var(--panel);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    font-size: 13px;
+  }
+  .toast[hidden] { display: none; }
+  .toast-msg {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .toast-btn {
+    background: transparent;
+    color: var(--accent);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    padding: 3px 9px;
+    border-radius: 6px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .toast-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.14);
+  }
+  .toast-close {
+    background: transparent;
+    color: var(--panel);
+    border: none;
+    padding: 2px 5px;
+    opacity: 0.7;
+    flex-shrink: 0;
+  }
+  .toast-close:hover { background: transparent; opacity: 1; }
+  .danger-btn.armed {
+    background: var(--danger);
+    color: #fff;
+    border-color: var(--danger);
+  }
+  @media (max-width: 900px) {
+    .app { --sidebar-w: 180px; --list-w: 260px; }
+  }
+  @media (max-width: 720px) {
+    .app, .app.sidebar-hidden {
+      grid-template-columns: 1fr;
+      grid-template-rows: auto 40vh 1fr;
+    }
+    .resizer { display: none; }
+    .pane { border-right: none; border-bottom: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<div id="app" class="app">
+  <aside id="sidebarPane" class="pane sidebar">
+    <div class="sidebar-header">
+      <div class="sidebar-brand-row">
+        <span class="brand">cairn</span>
+        <button id="helpBtn" title="Keyboard shortcuts (?)" style="padding:2px 7px;font-size:12px;">?</button>
+      </div>
+      <div class="sidebar-actions">
+        <button id="composeBtn" class="primary" title="Compose email (c)" style="flex:1;">Compose</button>
+        <button id="queueBtn" title="Pending local queue (q)" style="flex:1;">Queue <span id="queueCount">0</span></button>
+        <button id="syncBtn" title="Run neverest sync (S)">Sync</button>
+      </div>
+    </div>
+    <div style="padding:0 8px 6px;">
+      <button id="allInboxesBtn" class="nav-item active" type="button" title="Combined Inbox from all accounts (0)">
+        <span class="nav-name">All Inboxes</span>
+        <span id="allInboxesBadge" class="badge">0</span>
+      </button>
+    </div>
+    <div class="section-label">Accounts</div>
+    <div id="accounts" class="accounts"></div>
+    <div class="section-label">Mailboxes</div>
+    <div id="mailboxes" class="mailboxes"></div>
+    <div id="status" class="status-bar">Ready</div>
+  </aside>
+
+  <div id="sidebarResizer" class="resizer" title="Drag to resize sidebar (double-click to reset)"></div>
+
+  <section id="listPane" class="pane list-pane focused">
+    <div class="list-header">
+      <div class="list-title-row">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+          <button id="toggleSidebarBtn" class="sidebar-toggle-btn" type="button" title="Toggle sidebar (b)">☰</button>
+          <span id="listTitle" class="list-title">INBOX</span>
+        </div>
+        <div class="pills">
+          <button id="autoReadBtn" class="auto-read-btn" type="button" title="Toggle automatic mark-as-read (\Seen) when viewing unread emails">
+            <span class="auto-read-dot"></span>
+            <span id="autoReadLabel">Auto-read: ON</span>
+          </button>
+          <span id="listMeta" class="list-meta"></span>
+        </div>
+      </div>
+      <div class="search-row">
+        <input id="filterInput" class="search-input" type="search" placeholder="Search subject, sender, recipient..." />
+        <select id="scopeSelect" class="scope-select" title="Search scope">
+          <option value="all" selected>All</option>
+          <option value="account">Account</option>
+          <option value="mailbox">Mailbox</option>
+        </select>
+      </div>
+    </div>
+    <div id="emailList" class="email-list">
+      <div class="empty">Loading...</div>
+    </div>
+    <div class="pagination">
+      <button id="prevBtn" disabled>Prev</button>
+      <span id="pageInfo">-</span>
+      <button id="nextBtn" disabled>Next</button>
+    </div>
+  </section>
+
+  <div id="listResizer" class="resizer" title="Drag to resize email list (double-click to reset)"></div>
+
+  <main id="reader" class="pane reader-pane">
+    <div class="empty">Select an email to read</div>
+  </main>
+</div>
+
+<div id="queueModal" class="modal-backdrop" hidden>
+  <div class="modal">
+    <div class="modal-header">
+      <span class="modal-title" id="queueModalTitle">Pending Queue</span>
+      <button id="closeQueueBtn">Close</button>
+    </div>
+    <div class="modal-body" id="queueBody"></div>
+    <div class="modal-footer">
+      <button id="applyLocalBtn" title="Run neverest sync --queue-only (offline)">Apply Local</button>
+      <div class="pills">
+        <button id="refreshQueueBtn">Refresh</button>
+        <button id="syncNowBtn" class="primary">Sync Now</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="composeModal" class="modal-backdrop" hidden>
+  <div class="modal" style="width:min(680px,100%);">
+    <div class="modal-header">
+      <span class="modal-title" id="composeTitle">New Email</span>
+      <button id="closeComposeBtn" type="button">Close</button>
+    </div>
+    <div class="modal-body">
+      <div id="composeAutosaveBar" class="compose-autosave-bar" hidden>
+        <span id="composeAutosaveMsg"></span>
+        <button id="discardAutosaveBtn" type="button">Discard</button>
+      </div>
+      <div class="compose-form">
+        <div class="compose-row">
+          <label for="composeAccount">From</label>
+          <select id="composeAccount" class="compose-input"></select>
+        </div>
+        <div class="compose-row">
+          <label for="composeTo">To</label>
+          <input id="composeTo" class="compose-input" type="text" placeholder="recipient@example.com" />
+        </div>
+        <div class="compose-row">
+          <label for="composeCc">Cc</label>
+          <input id="composeCc" class="compose-input" type="text" placeholder="optional" />
+        </div>
+        <div class="compose-row">
+          <label for="composeSubject">Subject</label>
+          <input id="composeSubject" class="compose-input" type="text" placeholder="Subject" />
+        </div>
+        <textarea id="composeBody" class="compose-textarea" placeholder="Write your message... (Ctrl+Enter or Cmd+Enter to queue send)"></textarea>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <span id="composeHint" class="list-meta"></span>
+      <div class="pills">
+        <button id="saveDraftBtn" type="button" title="Save draft locally (Ctrl+S / Cmd+S)">Save Draft</button>
+        <button id="queueSendBtn" type="button">Queue Send</button>
+        <button id="sendNowBtn" class="primary" type="button">Send &amp; Sync</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="helpModal" class="modal-backdrop" hidden>
+  <div class="modal" style="width:min(720px,100%);">
+    <div class="modal-header">
+      <span class="modal-title">Keyboard Shortcuts (Vim / Helix)</span>
+      <button id="closeHelpBtn">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="shortcut-sections">
+        <div>
+          <h3 class="shortcut-group-title">Navigation &amp; Layout</h3>
+          <div class="shortcut-grid">
+            <kbd>Ctrl+h / Ctrl+l</kbd><span>Switch left / middle / right pane</span>
+            <kbd>b</kbd><span>Hide / show left sidebar</span>
+            <kbd>j / k</kbd><span>Move selection (or scroll reader)</span>
+            <kbd>gg / ge / G</kbd><span>Jump to top / bottom of pane</span>
+            <kbd>Enter / o</kbd><span>Activate highlighted sidebar item</span>
+            <kbd>n / p</kbd><span>Next / previous email</span>
+            <kbd>h / l</kbd><span>Previous / next page (also <kbd>[</kbd> / <kbd>]</kbd>)</span>
+            <kbd>J / K</kbd><span>Scroll reading pane down / up</span>
+          </div>
+        </div>
+        <div>
+          <h3 class="shortcut-group-title">Email Actions</h3>
+          <div class="shortcut-grid">
+            <kbd>c</kbd><span>Compose new email</span>
+            <kbd>R</kbd><span>Reply to current email</span>
+            <kbd>r</kbd><span>Toggle Read / Unread (<code>\Seen</code>)</span>
+            <kbd>s / *</kbd><span>Toggle Star / Unstar (<code>\Flagged</code>)</span>
+            <kbd>e</kbd><span>Archive (Archive / All Mail)</span>
+            <kbd>d</kbd><span>Delete (press twice in Trash)</span>
+            <kbd>u</kbd><span>Undo last archive / delete</span>
+            <kbd>v</kbd><span>Toggle HTML / Text view</span>
+            <kbd>i</kbd><span>Toggle remote images</span>
+          </div>
+        </div>
+        <div>
+          <h3 class="shortcut-group-title">Accounts &amp; Mailboxes</h3>
+          <div class="shortcut-grid">
+            <kbd>0</kbd><span>All Inboxes (combined view)</span>
+            <kbd>a</kbd><span>Switch to next account</span>
+            <kbd>1 - 9</kbd><span>Switch mailbox in account</span>
+          </div>
+        </div>
+        <div>
+          <h3 class="shortcut-group-title">Search, Sync &amp; Modals</h3>
+          <div class="shortcut-grid">
+            <kbd>/</kbd><span>Focus global search</span>
+            <kbd>q</kbd><span>Toggle pending queue modal</span>
+            <kbd>A</kbd><span>Apply local queue (offline)</span>
+            <kbd>S</kbd><span>Sync now (<code>neverest sync</code>)</span>
+            <kbd>Esc</kbd><span>Close modal / clear focus</span>
+            <kbd>?</kbd><span>Toggle this help</span>
+          </div>
+        </div>
+      </div>
+      <div style="margin-top:16px;padding-top:10px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <span class="list-meta">In Compose: <kbd>Ctrl+Enter</kbd> / <kbd>Cmd+Enter</kbd> queues send, <kbd>Ctrl+S</kbd> / <kbd>Cmd+S</kbd> saves draft (auto-saved locally).</span>
+        <button id="resetTokenBtn" type="button">Reset API Token</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="undoToast" class="toast" hidden>
+  <span id="undoToastMsg" class="toast-msg"></span>
+  <button id="undoToastBtn" class="toast-btn">Undo (u)</button>
+  <button id="undoToastClose" class="toast-close" title="Dismiss">✕</button>
+</div>
+
+<script>
+(() => {
+  const PAGE_SIZE = 30;
+  const state = {
+    token: localStorage.getItem("cairn_token") || "",
+    accounts: [],
+    account: null,
+    mailboxes: [],
+    mailbox: "INBOX",
+    unifiedInbox: true,
+    inboxUnreadTotal: 0,
+    inboxTotal: 0,
+    offset: 0,
+    total: 0,
+    emails: [],
+    selectedId: null,
+    selectedAccount: null,
+    selectedMailbox: null,
+    currentEmail: null,
+    viewMode: "html",
+    allowRemoteImages: true,
+    searchQuery: "",
+    searchScope: "all",
+    searchTimer: null,
+    autoRead: localStorage.getItem("cairn_auto_read") !== "0",
+    autoReadTimer: null,
+    writeChain: Promise.resolve(),
+    pendingKey: "",
+    pendingKeyTimer: null,
+    focusedPane: 1, // 0: sidebar, 1: list, 2: reader
+    sidebarIndex: 0,
+    sidebarHidden: localStorage.getItem("cairn_sidebar_hidden") === "1",
+    sidebarWidth: Math.max(160, Math.min(460, parseInt(localStorage.getItem("cairn_sidebar_w") || "230", 10) || 230)),
+    listWidth: Math.max(240, Math.min(680, parseInt(localStorage.getItem("cairn_list_w") || "340", 10) || 340)),
+    deleteArmedKey: null,
+    deleteArmedTimer: null,
+    lastUndo: null,
+    undoToastTimer: null,
+    composeInReplyTo: "",
+    composeReferences: "",
+    editingDraft: null,
+    editingQueueHandle: null,
+    composeDirty: false,
+    composeAutosaveTimer: null,
+    queuePreview: null,
+    emailsReqSeq: 0,
+    mailboxesReqSeq: 0,
+    queue: { actions: [], parked: [], errors: [], refused: [] },
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function setStatus(msg, kind = "") {
+    const el = $("status");
+    el.textContent = msg;
+    el.className = "status-bar" + (kind ? " " + kind : "");
+  }
+
+  function esc(s) {
+    return String(s ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+  }
+
+  function formatDate(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const now = new Date();
+    const sameDay = d.toDateString() === now.toDateString();
+    return sameDay
+      ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      : d.toLocaleDateString([], { month: "short", day: "numeric", year: d.getFullYear() !== now.getFullYear() ? "numeric" : undefined });
+  }
+
+  function formatSize(bytes) {
+    if (!bytes) return "";
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+    return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  async function api(path, opts = {}) {
+    const headers = Object.assign({}, opts.headers);
+    if (state.token) headers["Authorization"] = "Bearer " + state.token;
+    const res = await fetch(path, Object.assign({}, opts, { headers }));
+    if (res.status === 401) {
+      const entered = prompt("API token required:");
+      if (entered) {
+        state.token = entered.trim();
+        localStorage.setItem("cairn_token", state.token);
+        return api(path, opts);
+      }
+      throw new Error("Unauthorized");
+    }
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch {}
+    if (!res.ok) {
+      throw new Error((data && data.error) || ("HTTP " + res.status));
+    }
+    return data;
+  }
+
+  const MAILBOX_LABELS = {
+    "inbox": "Inbox",
+    "starred": "Starred",
+    "important": "Important",
+    "sent mail": "Sent",
+    "sent messages": "Sent",
+    "sent": "Sent",
+    "drafts": "Drafts",
+    "archive": "Archive",
+    "all mail": "All Mail",
+    "spam": "Spam",
+    "junk": "Junk",
+    "trash": "Trash",
+    "bin": "Trash",
+    "deleted messages": "Trash",
+    "deleted": "Trash",
+  };
+
+  const MAILBOX_ORDER = {
+    "Inbox": 0,
+    "Starred": 1,
+    "Important": 2,
+    "Sent": 3,
+    "Drafts": 4,
+    "Archive": 5,
+    "All Mail": 6,
+    "Spam": 7,
+    "Junk": 7,
+    "Trash": 8,
+  };
+
+  function formatAccountName(raw) {
+    const low = String(raw || "").toLowerCase();
+    if (low === "gmail") return "Gmail";
+    if (low === "icloud") return "iCloud";
+    return raw;
+  }
+
+  function formatMailboxName(raw) {
+    const s = String(raw || "");
+    const stripped = s.startsWith("[Gmail]/") ? s.slice("[Gmail]/".length) : s;
+    const mapped = MAILBOX_LABELS[stripped.toLowerCase()];
+    return mapped || stripped;
+  }
+
+  function sortMailboxes(list) {
+    return list.slice().sort((a, b) => {
+      const la = formatMailboxName(a.name);
+      const lb = formatMailboxName(b.name);
+      const ra = MAILBOX_ORDER[la] ?? 99;
+      const rb = MAILBOX_ORDER[lb] ?? 99;
+      if (ra !== rb) return ra - rb;
+      return la.localeCompare(lb);
+    });
+  }
+
+  function renderAccounts() {
+    const allBtn = $("allInboxesBtn");
+    if (allBtn) allBtn.classList.toggle("active", state.unifiedInbox);
+    const allBadge = $("allInboxesBadge");
+    if (allBadge) {
+      const unreadSum = state.inboxUnreadTotal;
+      const totalSum = state.inboxTotal;
+      allBadge.textContent = String(unreadSum > 0 ? unreadSum : totalSum);
+      allBadge.classList.toggle("unread", unreadSum > 0);
+    }
+
+    const el = $("accounts");
+    el.innerHTML = "";
+    for (const acc of state.accounts) {
+      const btn = document.createElement("button");
+      btn.className = "nav-item" + (!state.unifiedInbox && acc.name === state.account ? " active" : "");
+      btn.title = acc.name;
+      btn.innerHTML = `<span class="nav-name">${esc(formatAccountName(acc.name))}</span>` +
+        `<span class="badge${acc.unread > 0 ? " unread" : ""}">${acc.unread > 0 ? acc.unread : acc.total}</span>`;
+      btn.onclick = () => selectAccount(acc.name);
+      el.appendChild(btn);
+    }
+  }
+
+  function renderMailboxes() {
+    const el = $("mailboxes");
+    el.innerHTML = "";
+    for (const mb of state.mailboxes) {
+      const btn = document.createElement("button");
+      btn.className = "nav-item" + (!state.unifiedInbox && mb.name === state.mailbox ? " active" : "");
+      btn.title = mb.name;
+      btn.innerHTML = `<span class="nav-name">${esc(formatMailboxName(mb.name))}</span>` +
+        `<span class="badge${mb.unread > 0 ? " unread" : ""}">${mb.unread > 0 ? mb.unread : mb.total}</span>`;
+      btn.onclick = () => selectMailbox(mb.name);
+      el.appendChild(btn);
+    }
+  }
+
+  function hasQueuedAction(m) {
+    if (m.account !== state.account) return false;
+    const actions = (state.queue && state.queue.actions) || [];
+    const targetId = String(m.id);
+    return actions.some((r) => {
+      if (!r || r.itemId == null || String(r.itemId) !== targetId) return false;
+      if (!r.collection) return true;
+      return r.collection === m.mailbox || shortMailbox(r.collection) === m.mailbox;
+    });
+  }
+
+  function renderEmailList() {
+    const el = $("emailList");
+    const searching = state.searchQuery.length > 0;
+    const scopeLabel = state.searchScope === "all"
+      ? "All accounts"
+      : state.searchScope === "account"
+        ? `${formatAccountName(state.account)} (all)`
+        : formatMailboxName(state.mailbox);
+
+    $("listTitle").textContent = searching
+      ? `Search: ${scopeLabel}`
+      : state.unifiedInbox
+        ? "All Inboxes"
+        : formatMailboxName(state.mailbox);
+    $("listMeta").textContent = `${state.total} ${searching ? "matches" : "total"}`;
+
+    const start = state.total === 0 ? 0 : state.offset + 1;
+    const end = Math.min(state.offset + state.emails.length, state.total);
+    $("pageInfo").textContent = state.total === 0 ? "0" : `${start}-${end} / ${state.total}`;
+    $("prevBtn").disabled = state.offset === 0;
+    $("nextBtn").disabled = state.offset + PAGE_SIZE >= state.total;
+
+    if (state.emails.length === 0) {
+      el.innerHTML = `<div class="empty">${searching ? "No matching emails" : "No emails in this mailbox"}</div>`;
+      return;
+    }
+
+    el.innerHTML = "";
+    for (const m of state.emails) {
+      const isUnread = !(m.flags || []).includes("\\Seen");
+      const btn = document.createElement("button");
+      btn.className = "email-row" + (isUnread ? " unread" : "") + (m.id === state.selectedId && m.mailbox === state.selectedMailbox && m.account === state.selectedAccount ? " active" : "");
+      const sender = m.from_name || m.from || "(unknown)";
+      const extras = [];
+      if (searching && state.searchScope === "all") extras.push(`${formatAccountName(m.account)} · ${formatMailboxName(m.mailbox)}`);
+      else if (searching && state.searchScope === "account") extras.push(formatMailboxName(m.mailbox));
+      else if (!searching && state.unifiedInbox) extras.push(formatAccountName(m.account));
+      if (hasQueuedAction(m)) extras.push("queued");
+      if (m.has_attachment) extras.push("📎 attachment");
+      if (m.size) extras.push(formatSize(m.size));
+      btn.innerHTML =
+        `<div class="row-top">` +
+          `<span class="row-sender">${isUnread ? '<span class="unread-dot"></span>' : ""}<span class="row-sender-text">${esc(sender)}</span></span>` +
+          `<span class="row-date">${esc(formatDate(m.date))}</span>` +
+        `</div>` +
+        `<div class="row-subject">${esc(m.subject || "(no subject)")}</div>` +
+        (extras.length ? `<div class="row-meta">${esc(extras.join(" · "))}</div>` : "");
+      btn.dataset.id = String(m.id);
+      btn.dataset.account = m.account;
+      btn.dataset.mailbox = m.mailbox;
+      btn.onclick = () => selectEmail(m.id, m.account, m.mailbox);
+      el.appendChild(btn);
+    }
+    const active = el.querySelector(".email-row.active");
+    if (active) active.scrollIntoView({ block: "nearest" });
+  }
+
+  function injectCsp(html, csp) {
+    if (/<head[^>]*>/i.test(html)) {
+      return html.replace(/<head[^>]*>/i, (m) => m + csp);
+    }
+    if (/<!doctype[^>]*>/i.test(html)) {
+      return html.replace(/<!doctype[^>]*>/i, (m) => m + csp);
+    }
+    return csp + html;
+  }
+
+  function renderReader() {
+    const el = $("reader");
+    const m = state.currentEmail;
+    if (!m) {
+      el.innerHTML = `<div class="empty">Select an email to read</div>`;
+      return;
+    }
+
+    const hasHtml = Boolean(m.html_body);
+    const hasText = Boolean(m.text_body);
+    const hasRemoteAssets = hasHtml && /https?:\/\//i.test(m.html_body);
+    let mode = state.viewMode;
+    if (mode === "html" && !hasHtml && hasText) mode = "text";
+    if (mode === "text" && !hasText && hasHtml) mode = "html";
+
+    const flags = m.flags || [];
+    const isSeen = flags.includes("\\Seen");
+    const isFlagged = flags.includes("\\Flagged");
+    const isDraft = flags.includes("\\Draft") || /(^|\/)drafts$/i.test(m.mailbox || "");
+    const delKey = `${m.account}:${m.mailbox}:${m.id}`;
+    const isDeleteArmed = state.deleteArmedKey === delKey;
+    const archiveTarget = getArchiveMailbox(m.account);
+    const canArchive = Boolean(archiveTarget) && archiveTarget !== m.mailbox;
+    const flagsHtml = flags.map((f) => `<span class="pill">${esc(f)}</span>`).join("");
+    const attHtml = (m.attachments || [])
+      .map((a) => `<span class="pill">📎 ${esc(a.filename)} (${esc(formatSize(a.size))})</span>`)
+      .join("");
+
+    el.innerHTML =
+      `<div class="reader-header">` +
+        `<h1 class="reader-subject">${esc(m.subject || "(no subject)")}</h1>` +
+        `<div class="meta-grid">` +
+          `<span>From</span><span class="meta-val">${esc(m.from)}</span>` +
+          (m.to ? `<span>To</span><span class="meta-val">${esc(m.to)}</span>` : "") +
+          (m.cc ? `<span>Cc</span><span class="meta-val">${esc(m.cc)}</span>` : "") +
+          (m.date ? `<span>Date</span><span class="meta-val">${esc(m.date)}</span>` : "") +
+        `</div>` +
+        `<div class="toolbar">` +
+          `<div class="pills">${flagsHtml}${attHtml}</div>` +
+          `<div class="pills">` +
+            (isDraft ? `<button id="editDraftBtn" class="primary" title="Edit draft">Edit Draft</button>` : "") +
+            `<button id="replyBtn" title="Reply to email (R)">Reply</button>` +
+            `<button id="toggleSeenBtn">${isSeen ? "Mark Unread" : "Mark Read"}</button>` +
+            `<button id="toggleStarBtn" class="${isFlagged ? "active" : ""}">${isFlagged ? "★ Unstar" : "☆ Star"}</button>` +
+            (canArchive ? `<button id="archiveBtn" title="Archive email (e)">Archive</button>` : "") +
+            `<button id="deleteBtn" class="danger-btn${isDeleteArmed ? " armed" : ""}">${isDeleteArmed ? "Confirm? (d)" : "Delete"}</button>` +
+            (hasHtml && hasRemoteAssets ? `<button id="toggleImagesBtn" class="${state.allowRemoteImages ? "active" : ""}" title="Load remote images for this email (i)">${state.allowRemoteImages ? "Images: On" : "Show images"}</button>` : "") +
+            (hasHtml ? `<button id="modeHtml" class="${mode === "html" ? "active" : ""}">HTML</button>` : "") +
+            (hasText ? `<button id="modeText" class="${mode === "text" ? "active" : ""}">Text</button>` : "") +
+          `</div>` +
+        `</div>` +
+      `</div>` +
+      `<div class="reader-body" id="readerBody"></div>`;
+
+    const bodyEl = $("readerBody");
+    if (mode === "html" && hasHtml) {
+      const iframe = document.createElement("iframe");
+      iframe.className = "html-frame";
+      // Allow same-origin WITHOUT allow-scripts so keyboard scrolling works while all JS stays blocked.
+      iframe.setAttribute("sandbox", "allow-same-origin");
+      const csp = state.allowRemoteImages
+        ? `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline' https: http:; img-src data: https: http:; font-src data: https: http:; object-src 'none'; frame-src 'none';">`
+        : `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; object-src 'none'; frame-src 'none';">`;
+      iframe.srcdoc = injectCsp(m.html_body, csp);
+      iframe.addEventListener("load", () => {
+        try {
+          const doc = iframe.contentDocument;
+          if (!doc) return;
+          doc.addEventListener("keydown", handleKeydown);
+          doc.addEventListener("click", (e) => {
+            const link = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+            if (!link) return;
+            const rawHref = (link.getAttribute("href") || "").trim();
+            if (!rawHref) return;
+            if (rawHref.startsWith("#")) return; // Keep in-email anchor jumps working.
+            e.preventDefault();
+            try {
+              if (!/^(https?:\/\/|mailto:)/i.test(rawHref)) {
+                setStatus("Blocked unsafe or relative link URL", "err");
+                return;
+              }
+              const parsed = new URL(rawHref);
+              if (parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "mailto:") {
+                const targetUrl = (parsed.protocol === "mailto:") ? rawHref : parsed.href;
+                window.open(targetUrl, "_blank", "noopener,noreferrer");
+              } else {
+                setStatus(`Blocked unsafe link scheme: ${parsed.protocol}`, "err");
+              }
+            } catch {
+              setStatus("Blocked invalid link URL", "err");
+            }
+          });
+          doc.addEventListener("mousedown", () => {
+            if (state.focusedPane !== 2) {
+              state.focusedPane = 2;
+              PANES.forEach((pid, pi) => $(pid).classList.toggle("focused", pi === 2));
+            }
+          });
+        } catch {}
+      });
+      bodyEl.appendChild(iframe);
+    } else if (hasText) {
+      const pre = document.createElement("pre");
+      pre.className = "text-body";
+      pre.textContent = m.text_body;
+      bodyEl.appendChild(pre);
+    } else {
+      bodyEl.innerHTML = `<div class="empty">(empty body)</div>`;
+    }
+
+    const imgBtn = $("toggleImagesBtn");
+    if (imgBtn) imgBtn.onclick = () => { state.allowRemoteImages = !state.allowRemoteImages; renderReader(); };
+    const htmlBtn = $("modeHtml");
+    if (htmlBtn) htmlBtn.onclick = () => { state.viewMode = "html"; renderReader(); };
+    const textBtn = $("modeText");
+    if (textBtn) textBtn.onclick = () => { state.viewMode = "text"; renderReader(); };
+    const editDraftBtn = $("editDraftBtn");
+    if (editDraftBtn) editDraftBtn.onclick = () => openDraft(m);
+    $("replyBtn").onclick = () => openReply(m);
+    $("toggleSeenBtn").onclick = () => toggleFlag(m, "\\Seen", !isSeen);
+    $("toggleStarBtn").onclick = () => toggleFlag(m, "\\Flagged", !isFlagged);
+    const archiveBtn = $("archiveBtn");
+    if (archiveBtn) archiveBtn.onclick = () => archiveCurrentEmail(m);
+    $("deleteBtn").onclick = () => deleteCurrentEmail(m);
+  }
+
+  async function loadQueue() {
+    if (!state.account) return;
+    try {
+      const data = await api(`/accounts/${encodeURIComponent(state.account)}/queue`);
+      state.queue = data || { actions: [], parked: [], errors: [], refused: [] };
+      const count = (state.queue.actions || []).length + (state.queue.parked || []).length;
+      $("queueCount").textContent = String(count);
+      if (state.emails.length > 0) renderEmailList();
+      if (!$("queueModal").hidden) renderQueueModal();
+    } catch (err) {
+      $("queueCount").textContent = "?";
+    }
+  }
+
+  function formatQueueLabel(r, fallbackTitle) {
+    const kind = r.kind || fallbackTitle;
+    let detail = r.detail || "";
+    if (kind === "set-flags") {
+      if (detail === "+\\Seen") return { badge: "Mark Read", detail: "+\\Seen", cls: "seen" };
+      if (detail === "-\\Seen") return { badge: "Mark Unread", detail: "-\\Seen", cls: "unseen" };
+      if (detail === "+\\Flagged") return { badge: "Star", detail: "+\\Flagged", cls: "" };
+      if (detail === "-\\Flagged") return { badge: "Unstar", detail: "-\\Flagged", cls: "unseen" };
+      return { badge: "Flags", detail: detail || "set-flags", cls: "" };
+    }
+    if (kind === "move") {
+      if (detail.includes(" -> ")) {
+        const [fromMb, toMb] = detail.split(" -> ");
+        detail = `${formatMailboxName(fromMb)} → ${formatMailboxName(toMb)}`;
+      }
+      return { badge: "Move", detail, cls: "" };
+    }
+    if (kind === "remove") {
+      if (detail.startsWith("Delete from ")) {
+        detail = `Delete from ${formatMailboxName(detail.slice("Delete from ".length))}`;
+      }
+      return { badge: "Delete", detail, cls: "del" };
+    }
+    if (kind === "add" || kind === "append") {
+      const col = shortMailbox(r.collection);
+      const isDraftAdd = /(^|\/)drafts$/i.test(col);
+      return { badge: isDraftAdd ? "Draft" : "Add", detail: detail || (col ? `Save to ${formatMailboxName(col)}` : ""), cls: "" };
+    }
+    if (kind === "submit") return { badge: "Send", detail: detail || "Send email", cls: "" };
+    return { badge: kind, detail, cls: "" };
+  }
+
+  function shortMailbox(col) {
+    const s = String(col || "");
+    const idx = s.indexOf("/imap/");
+    return idx >= 0 ? s.slice(idx + 6) : s;
+  }
+
+  function formatQueueTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
+  async function viewQueueEmail(row, metaInfo) {
+    const handle = String(row.handle ?? row.row);
+    try {
+      setStatus("Loading queued email...");
+      const data = await api(`/accounts/${encodeURIComponent(state.account)}/queue/${encodeURIComponent(handle)}`);
+      state.queuePreview = {
+        handle,
+        row,
+        metaInfo,
+        email: data,
+      };
+      renderQueueModal();
+      setStatus("Loaded queued email", "ok");
+    } catch (err) {
+      setStatus("Failed to load queued email: " + err.message, "err");
+    }
+  }
+
+  function renderQueueModal() {
+    const body = $("queueBody");
+    if (state.queuePreview) {
+      const { handle, row, email: m } = state.queuePreview;
+      const lbl = formatQueueLabel(row, row.kind || "Queued");
+      $("queueModalTitle").textContent = `Queued ${lbl.badge} #${m.row} (${state.account})`;
+      body.innerHTML = "";
+
+      const bar = document.createElement("div");
+      bar.className = "queue-preview-toolbar";
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.textContent = "← Back to Queue";
+      backBtn.onclick = () => { state.queuePreview = null; renderQueueModal(); };
+      bar.appendChild(backBtn);
+
+      const actionsWrap = document.createElement("div");
+      actionsWrap.className = "pills";
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.textContent = "Edit in Compose";
+      editBtn.onclick = () => {
+        $("queueModal").hidden = true;
+        state.queuePreview = null;
+        openCompose({
+          title: m.kind === "submit" ? "Edit Queued Send" : "Edit Queued Draft",
+          account: m.account,
+          to: m.to || "",
+          cc: m.cc || "",
+          subject: m.subject || "",
+          body: extractComposeBody(m),
+          inReplyTo: findEmailHeader(m, "In-Reply-To"),
+          references: findEmailHeader(m, "References"),
+          editingQueueHandle: { account: m.account, handle },
+        });
+      };
+      actionsWrap.appendChild(editBtn);
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "danger-btn";
+      cancelBtn.textContent = m.kind === "submit" ? "Cancel Send" : "Cancel";
+      cancelBtn.onclick = async () => {
+        state.queuePreview = null;
+        await cancelQueueRow(handle);
+      };
+      actionsWrap.appendChild(cancelBtn);
+      bar.appendChild(actionsWrap);
+      body.appendChild(bar);
+
+      const header = document.createElement("div");
+      const attHtml = (m.attachments || [])
+        .map((a) => `<span class="pill">📎 ${esc(a.filename)} (${esc(formatSize(a.size))})</span>`)
+        .join("");
+      header.innerHTML =
+        `<div class="queue-kind" style="margin-bottom:6px;">` +
+          `<span class="queue-badge${lbl.cls ? " " + lbl.cls : ""}">${esc(lbl.badge)}</span>` +
+          (lbl.detail ? `<span>${esc(lbl.detail)}</span>` : "") +
+          `<span class="queue-meta">${esc(formatQueueTime(row.queuedAt))}</span>` +
+        `</div>` +
+        `<h2 class="reader-subject" style="font-size:17px;">${esc(m.subject || "(no subject)")}</h2>` +
+        `<div class="meta-grid">` +
+          `<span>From</span><span class="meta-val">${esc(m.from || "")}</span>` +
+          (m.to ? `<span>To</span><span class="meta-val">${esc(m.to)}</span>` : "") +
+          (m.cc ? `<span>Cc</span><span class="meta-val">${esc(m.cc)}</span>` : "") +
+          (m.date ? `<span>Date</span><span class="meta-val">${esc(m.date)}</span>` : "") +
+          `<span>Target</span><span class="meta-val">${esc(formatMailboxName(m.collection || ""))}</span>` +
+        `</div>` +
+        (attHtml ? `<div class="pills" style="margin-top:8px;">${attHtml}</div>` : "");
+      body.appendChild(header);
+
+      const previewBody = document.createElement("div");
+      previewBody.className = "queue-preview-body";
+      if (m.text_body) {
+        const pre = document.createElement("pre");
+        pre.className = "text-body";
+        pre.textContent = m.text_body;
+        previewBody.appendChild(pre);
+      } else if (m.html_body) {
+        const iframe = document.createElement("iframe");
+        iframe.className = "html-frame";
+        iframe.style.minHeight = "260px";
+        iframe.setAttribute("sandbox", "allow-same-origin");
+        const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; object-src 'none'; frame-src 'none';">`;
+        iframe.srcdoc = injectCsp(m.html_body, csp);
+        previewBody.appendChild(iframe);
+      } else {
+        previewBody.innerHTML = `<div class="empty">(empty body)</div>`;
+      }
+      body.appendChild(previewBody);
+      return;
+    }
+
+    $("queueModalTitle").textContent = `Pending Queue (${state.account})`;
+    const actions = state.queue.actions || [];
+    const parked = state.queue.parked || [];
+    const refused = state.queue.refused || [];
+
+    if (actions.length === 0 && parked.length === 0 && refused.length === 0) {
+      body.innerHTML = `<div class="empty">No pending local changes</div>`;
+      return;
+    }
+
+    body.innerHTML = "";
+    const addSection = (title, rows, cancellable) => {
+      if (rows.length === 0) return;
+      const h = document.createElement("div");
+      h.className = "section-label";
+      h.style.paddingLeft = "0";
+      h.textContent = `${title} (${rows.length})`;
+      body.appendChild(h);
+      for (const r of rows) {
+        const div = document.createElement("div");
+        div.className = "queue-row";
+        const lbl = formatQueueLabel(r, title);
+        const canPreview = Boolean(r.has_body);
+        const meta = [
+          formatMailboxName(shortMailbox(r.collection)),
+          r.itemId != null ? `#${r.itemId}` : "",
+          formatQueueTime(r.queuedAt || r.refusedAt),
+          r.error || r.reason || "",
+        ].filter(Boolean).join(" · ");
+        const info = document.createElement("div");
+        info.className = "queue-info";
+        info.innerHTML =
+          `<div class="queue-kind">` +
+            `<span class="queue-badge${lbl.cls ? " " + lbl.cls : ""}">${esc(lbl.badge)}</span>` +
+            (lbl.detail ? `<span>${esc(lbl.detail)}</span>` : "") +
+          `</div>` +
+          `<div class="queue-sub${canPreview ? " clickable" : ""}">${esc(r.subject || "(no subject)")}</div>` +
+          `<div class="queue-meta">${esc(meta)}</div>`;
+        if (canPreview) {
+          info.querySelector(".queue-sub").onclick = () => viewQueueEmail(r, meta);
+        }
+        div.appendChild(info);
+
+        if (canPreview || cancellable) {
+          const btnWrap = document.createElement("div");
+          btnWrap.className = "pills";
+          if (canPreview) {
+            const viewBtn = document.createElement("button");
+            viewBtn.textContent = "View";
+            viewBtn.onclick = () => viewQueueEmail(r, meta);
+            btnWrap.appendChild(viewBtn);
+          }
+          if (cancellable) {
+            const btn = document.createElement("button");
+            btn.className = "danger-btn";
+            btn.textContent = "Cancel";
+            btn.onclick = () => cancelQueueRow(String(r.handle ?? r.row));
+            btnWrap.appendChild(btn);
+          }
+          div.appendChild(btnWrap);
+        }
+        body.appendChild(div);
+      }
+    };
+
+    addSection("Queued Actions", actions, true);
+    addSection("Parked", parked, true);
+    addSection("Refused", refused, false);
+  }
+
+  function enqueueWrite(fn) {
+    const next = state.writeChain.then(fn, fn);
+    state.writeChain = next.catch(() => {});
+    return next;
+  }
+
+  function isCurrentEmail(m) {
+    return Boolean(
+      state.currentEmail &&
+      state.currentEmail.id === m.id &&
+      state.currentEmail.account === m.account &&
+      state.currentEmail.mailbox === m.mailbox
+    );
+  }
+
+  async function cancelQueueRow(row) {
+    try {
+      await api(`/accounts/${encodeURIComponent(state.account)}/queue/${encodeURIComponent(row)}`, { method: "DELETE" });
+      setStatus("Cancelled queued action", "ok");
+      await loadAccounts();
+      await loadMailboxes();
+      await loadQueue();
+      await loadEmails();
+    } catch (err) {
+      setStatus("Cancel failed: " + err.message, "err");
+    }
+  }
+
+  function adjustUnreadCounts(accountName, mailboxName, delta) {
+    const acc = state.accounts.find((a) => a.name === accountName);
+    if (acc) acc.unread = Math.max(0, (acc.unread || 0) + delta);
+    if (mailboxName && mailboxName.toUpperCase() === "INBOX") {
+      state.inboxUnreadTotal = Math.max(0, (state.inboxUnreadTotal || 0) + delta);
+    }
+    if (state.account === accountName) {
+      const mb = state.mailboxes.find((b) => b.name === mailboxName);
+      if (mb) mb.unread = Math.max(0, (mb.unread || 0) + delta);
+    }
+    renderAccounts();
+    renderMailboxes();
+  }
+
+  async function toggleFlag(m, flag, add) {
+    if (flag === "\\Seen") cancelAutoRead();
+    const prevFlags = (m.flags || []).slice();
+    const wasSeen = prevFlags.includes("\\Seen");
+    const nextSet = new Set(prevFlags);
+    if (add) nextSet.add(flag); else nextSet.delete(flag);
+    const nextFlags = Array.from(nextSet);
+    const isSeenNow = nextFlags.includes("\\Seen");
+    const unreadDelta = (flag === "\\Seen" && wasSeen !== isSeenNow) ? (isSeenNow ? -1 : 1) : 0;
+
+    // Optimistically update UI immediately (only touch reader if still viewing this exact email).
+    m.flags = nextFlags;
+    const listRow = state.emails.find((e) => e.id === m.id && e.account === m.account && e.mailbox === m.mailbox);
+    if (listRow) listRow.flags = nextFlags.slice();
+    if (isCurrentEmail(m)) state.currentEmail.flags = nextFlags.slice();
+    if (unreadDelta !== 0) adjustUnreadCounts(m.account, m.mailbox, unreadDelta);
+    renderEmailList();
+    if (isCurrentEmail(m)) renderReader();
+
+    try {
+      await enqueueWrite(() =>
+        api(`/accounts/${encodeURIComponent(m.account)}/emails/${m.id}/flags`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mailbox: m.mailbox, add: add ? [flag] : [], remove: add ? [] : [flag] }),
+        })
+      );
+      await loadQueue();
+      setStatus(`Queued ${add ? "+" : "-"}${flag} (click Sync to push)`, "ok");
+    } catch (err) {
+      m.flags = prevFlags;
+      const r = state.emails.find((e) => e.id === m.id && e.account === m.account && e.mailbox === m.mailbox);
+      if (r) r.flags = prevFlags.slice();
+      if (isCurrentEmail(m)) state.currentEmail.flags = prevFlags.slice();
+      if (unreadDelta !== 0) adjustUnreadCounts(m.account, m.mailbox, -unreadDelta);
+      renderEmailList();
+      if (isCurrentEmail(m)) renderReader();
+      setStatus("Flag failed: " + err.message, "err");
+    }
+  }
+
+  function removeEmailFromView(m) {
+    cancelAutoRead();
+    const idx = state.emails.findIndex(
+      (e) => e.id === m.id && e.account === m.account && e.mailbox === m.mailbox
+    );
+    if (idx !== -1) {
+      state.emails.splice(idx, 1);
+      state.total = Math.max(0, state.total - 1);
+    }
+
+    if (state.emails.length > 0) {
+      const nextIdx = idx === -1 ? 0 : Math.min(idx, state.emails.length - 1);
+      const next = state.emails[nextIdx];
+      renderEmailList();
+      selectEmail(next.id, next.account, next.mailbox);
+    } else {
+      state.selectedId = null;
+      state.selectedAccount = null;
+      state.selectedMailbox = null;
+      state.currentEmail = null;
+      renderEmailList();
+      renderReader();
+    }
+  }
+
+  function isTrashMailbox(name) {
+    const low = String(name || "").toLowerCase();
+    return low.includes("trash") || low.includes("deleted") || low === "bin" || low.endsWith("/bin");
+  }
+
+  function isUntrustedMailbox(name) {
+    const low = String(name || "").toLowerCase();
+    return isTrashMailbox(name) || low.includes("spam") || low.includes("junk");
+  }
+
+  function clearDeleteArm() {
+    state.deleteArmedKey = null;
+    if (state.deleteArmedTimer) {
+      clearTimeout(state.deleteArmedTimer);
+      state.deleteArmedTimer = null;
+    }
+  }
+
+  function hideUndoToast() {
+    if (state.undoToastTimer) {
+      clearTimeout(state.undoToastTimer);
+      state.undoToastTimer = null;
+    }
+    $("undoToast").hidden = true;
+    state.lastUndo = null;
+  }
+
+  function showUndoToast(message, undoInfo) {
+    if (state.undoToastTimer) clearTimeout(state.undoToastTimer);
+    state.lastUndo = undoInfo;
+    $("undoToastMsg").textContent = message;
+    $("undoToast").hidden = false;
+    state.undoToastTimer = setTimeout(hideUndoToast, 6000);
+  }
+
+  function findQueueHandleForItem(actions, itemId, mailbox, kind) {
+    const target = String(itemId);
+    for (let i = actions.length - 1; i >= 0; i--) {
+      const r = actions[i];
+      if (!r || r.itemId == null || String(r.itemId) !== target) continue;
+      if (kind && r.kind && r.kind !== kind) continue;
+      if (mailbox && r.collection && r.collection !== mailbox && shortMailbox(r.collection) !== mailbox) continue;
+      return String(r.handle ?? r.row);
+    }
+    return null;
+  }
+
+  async function undoLastAction() {
+    const u = state.lastUndo;
+    if (!u) return;
+    hideUndoToast();
+    try {
+      const qData = await api(`/accounts/${encodeURIComponent(u.account)}/queue`);
+      const actions = (qData && qData.actions) || [];
+      const handle = findQueueHandleForItem(actions, u.id, u.mailbox, u.kind);
+      if (!handle) {
+        setStatus("Nothing to undo (already applied or synced)", "err");
+        return;
+      }
+      await api(`/accounts/${encodeURIComponent(u.account)}/queue/${encodeURIComponent(handle)}`, {
+        method: "DELETE",
+      });
+      await loadAccounts();
+      await loadMailboxes();
+      await loadQueue();
+      await loadEmails();
+      setStatus(`Undid ${u.label}`, "ok");
+    } catch (err) {
+      setStatus("Undo failed: " + err.message, "err");
+    }
+  }
+
+  function getArchiveMailbox(accountName) {
+    const low = String(accountName || "").toLowerCase();
+    if (low === "gmail") return "[Gmail]/All Mail";
+    if (low === "icloud") return "Archive";
+    if (accountName === state.account) {
+      const arch = state.mailboxes.find((b) => b.name.toLowerCase() === "archive");
+      if (arch) return arch.name;
+      const allMail = state.mailboxes.find((b) => b.name.toLowerCase() === "[gmail]/all mail");
+      if (allMail) return allMail.name;
+    }
+    return "Archive";
+  }
+
+  async function archiveCurrentEmail(m) {
+    const targetMailbox = getArchiveMailbox(m.account);
+    if (!targetMailbox || m.mailbox === targetMailbox) {
+      setStatus("Already in Archive");
+      return;
+    }
+    clearDeleteArm();
+    cancelAutoRead();
+    try {
+      await api(`/accounts/${encodeURIComponent(m.account)}/emails/${m.id}/move`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ from: m.mailbox, to: targetMailbox }),
+      });
+      if (state.unifiedInbox || state.searchScope === "mailbox" || state.searchQuery.length === 0) {
+        removeEmailFromView(m);
+      }
+      await loadQueue();
+      const shortSubj = (m.subject || "(no subject)").slice(0, 36);
+      const targetLabel = formatMailboxName(targetMailbox);
+      showUndoToast(`Archived "${shortSubj}" → ${targetLabel}`, {
+        account: m.account,
+        mailbox: m.mailbox,
+        id: m.id,
+        kind: "move",
+        label: "archive",
+      });
+      setStatus(`Queued archive to ${targetLabel} (u to undo, Sync to push)`, "ok");
+    } catch (err) {
+      setStatus("Archive failed: " + err.message, "err");
+    }
+  }
+
+  function updateDeleteBtnState() {
+    const btn = $("deleteBtn");
+    if (!btn || !state.currentEmail) return;
+    const m = state.currentEmail;
+    const armed = state.deleteArmedKey === `${m.account}:${m.mailbox}:${m.id}`;
+    btn.classList.toggle("armed", armed);
+    btn.textContent = armed ? "Confirm? (d)" : "Delete";
+  }
+
+  async function deleteCurrentEmail(m) {
+    const delKey = `${m.account}:${m.mailbox}:${m.id}`;
+    if (isTrashMailbox(m.mailbox) && state.deleteArmedKey !== delKey) {
+      clearDeleteArm();
+      state.deleteArmedKey = delKey;
+      state.deleteArmedTimer = setTimeout(() => {
+        if (state.deleteArmedKey === delKey) {
+          clearDeleteArm();
+          updateDeleteBtnState();
+        }
+      }, 3000);
+      updateDeleteBtnState();
+      setStatus("Press d or click Confirm? again to delete from Trash");
+      return;
+    }
+
+    clearDeleteArm();
+    cancelAutoRead();
+    try {
+      await api(`/accounts/${encodeURIComponent(m.account)}/emails/${m.id}?mailbox=${encodeURIComponent(m.mailbox)}`, {
+        method: "DELETE",
+      });
+      removeEmailFromView(m);
+      await loadQueue();
+      const shortSubj = (m.subject || "(no subject)").slice(0, 36);
+      showUndoToast(`Deleted "${shortSubj}"`, {
+        account: m.account,
+        mailbox: m.mailbox,
+        id: m.id,
+        kind: "remove",
+        label: "delete",
+      });
+      setStatus("Queued delete (u to undo, Sync to push)", "ok");
+    } catch (err) {
+      setStatus("Delete failed: " + err.message, "err");
+    }
+  }
+
+  async function runSync(queueOnly = false) {
+    const syncBtn = $("syncBtn");
+    const applyBtn = $("applyLocalBtn");
+    const syncNowBtn = $("syncNowBtn");
+    syncBtn.disabled = true;
+    applyBtn.disabled = true;
+    syncNowBtn.disabled = true;
+    setStatus(queueOnly ? `Applying local queue (${state.account})...` : `Syncing ${state.account || "all"}...`);
+    try {
+      const base = state.account ? `/accounts/${encodeURIComponent(state.account)}/sync` : "/sync";
+      const url = queueOnly ? `${base}?queue_only=1` : base;
+      await api(url, { method: "POST" });
+      await loadAccounts();
+      await loadMailboxes();
+      await loadEmails();
+      await loadQueue();
+      if (state.currentEmail) {
+        const mb = encodeURIComponent(state.currentEmail.mailbox);
+        const refreshed = await api(`/accounts/${encodeURIComponent(state.currentEmail.account)}/emails/${state.currentEmail.id}?mailbox=${mb}`).catch(() => null);
+        state.currentEmail = refreshed;
+        renderReader();
+      }
+      setStatus(queueOnly ? "Applied local queue" : "Synced", "ok");
+    } catch (err) {
+      setStatus("Sync failed: " + err.message, "err");
+    } finally {
+      syncBtn.disabled = false;
+      applyBtn.disabled = false;
+      syncNowBtn.disabled = false;
+    }
+  }
+
+  async function loadAccounts() {
+    const data = await api("/accounts");
+    state.accounts = data.accounts || [];
+    if (!state.account && state.accounts.length > 0) {
+      const def = state.accounts.find((a) => a.is_default) || state.accounts[0];
+      state.account = def.name;
+    }
+    renderAccounts();
+  }
+
+  async function loadMailboxes() {
+    if (!state.account) return;
+    const seq = ++state.mailboxesReqSeq;
+    const reqAccount = state.account;
+    const data = await api(`/accounts/${encodeURIComponent(reqAccount)}/mailboxes`);
+    if (seq !== state.mailboxesReqSeq || state.account !== reqAccount) return;
+    state.mailboxes = sortMailboxes(data.mailboxes || []);
+    if (!state.mailboxes.some((m) => m.name === state.mailbox)) {
+      const inbox = state.mailboxes.find((m) => m.name.toUpperCase() === "INBOX") || state.mailboxes[0];
+      state.mailbox = inbox ? inbox.name : "INBOX";
+    }
+    renderMailboxes();
+  }
+
+  async function refreshUnifiedInboxCounts() {
+    try {
+      const data = await api("/emails?scope=inboxes&limit=1&offset=0");
+      state.inboxTotal = data.total || 0;
+      state.inboxUnreadTotal = data.unread || 0;
+      renderAccounts();
+    } catch {}
+  }
+
+  async function loadEmails() {
+    if (!state.account && state.searchScope !== "all" && !state.unifiedInbox) return;
+    const seq = ++state.emailsReqSeq;
+    $("emailList").innerHTML = `<div class="empty">Loading...</div>`;
+    let url;
+    if (state.searchQuery.length > 0) {
+      const params = new URLSearchParams({
+        q: state.searchQuery,
+        scope: state.searchScope,
+        limit: String(PAGE_SIZE),
+        offset: String(state.offset),
+      });
+      if (state.searchScope !== "all" && state.account) params.set("account", state.account);
+      if (state.searchScope === "mailbox") params.set("mailbox", state.mailbox);
+      url = `/emails?${params.toString()}`;
+    } else if (state.unifiedInbox) {
+      url = `/emails?scope=inboxes&limit=${PAGE_SIZE}&offset=${state.offset}`;
+    } else {
+      url = `/accounts/${encodeURIComponent(state.account)}/emails?mailbox=${encodeURIComponent(state.mailbox)}&limit=${PAGE_SIZE}&offset=${state.offset}`;
+    }
+    const data = await api(url);
+    if (seq !== state.emailsReqSeq) return;
+    state.emails = data.emails || [];
+    state.total = data.total || 0;
+    if (!state.searchQuery && state.unifiedInbox) {
+      state.inboxTotal = data.total || 0;
+      state.inboxUnreadTotal = data.unread || 0;
+      renderAccounts();
+    }
+    renderEmailList();
+  }
+
+  async function selectAllInboxes() {
+    cancelAutoRead();
+    clearDeleteArm();
+    state.unifiedInbox = true;
+    state.offset = 0;
+    state.selectedId = null;
+    state.currentEmail = null;
+    state.searchQuery = "";
+    $("filterInput").value = "";
+    renderAccounts();
+    renderMailboxes();
+    renderReader();
+    await loadEmails();
+  }
+
+  function cancelAutoRead() {
+    if (state.autoReadTimer) {
+      clearTimeout(state.autoReadTimer);
+      state.autoReadTimer = null;
+    }
+  }
+
+  function scheduleAutoRead(m) {
+    cancelAutoRead();
+    if (!state.autoRead) return;
+    if ((m.flags || []).includes("\\Seen")) return;
+    const targetId = m.id;
+    const targetAccount = m.account;
+    const targetMailbox = m.mailbox;
+    state.autoReadTimer = setTimeout(() => {
+      state.autoReadTimer = null;
+      if (!state.autoRead) return;
+      if (
+        !state.currentEmail ||
+        state.currentEmail.id !== targetId ||
+        state.currentEmail.account !== targetAccount ||
+        state.currentEmail.mailbox !== targetMailbox
+      ) return;
+      if ((state.currentEmail.flags || []).includes("\\Seen")) return;
+      toggleFlag(state.currentEmail, "\\Seen", true);
+    }, 350);
+  }
+
+  async function selectAccount(name) {
+    cancelAutoRead();
+    state.unifiedInbox = false;
+    state.account = name;
+    state.offset = 0;
+    state.selectedId = null;
+    state.currentEmail = null;
+    state.searchQuery = "";
+    $("filterInput").value = "";
+    renderAccounts();
+    renderReader();
+    await loadMailboxes();
+    await loadEmails();
+    await loadQueue();
+  }
+
+  async function selectMailbox(name) {
+    cancelAutoRead();
+    state.unifiedInbox = false;
+    state.mailbox = name;
+    state.offset = 0;
+    state.selectedId = null;
+    state.currentEmail = null;
+    state.searchQuery = "";
+    $("filterInput").value = "";
+    renderAccounts();
+    renderMailboxes();
+    renderReader();
+    await loadEmails();
+  }
+
+  async function selectEmail(id, accountName, mailboxName) {
+    cancelAutoRead();
+    clearDeleteArm();
+    const acc = accountName || state.account;
+    const mb = mailboxName || state.mailbox;
+    state.selectedId = id;
+    state.selectedAccount = acc;
+    state.selectedMailbox = mb;
+    state.allowRemoteImages = !isUntrustedMailbox(mb);
+    renderEmailList();
+    $("reader").innerHTML = `<div class="empty">Loading message...</div>`;
+    try {
+      const qs = mb ? `?mailbox=${encodeURIComponent(mb)}` : "";
+      const data = await api(`/accounts/${encodeURIComponent(acc)}/emails/${id}${qs}`);
+      if (state.selectedId !== id || state.selectedAccount !== acc || state.selectedMailbox !== mb) return;
+      state.currentEmail = data;
+      renderReader();
+      scheduleAutoRead(data);
+    } catch (err) {
+      $("reader").innerHTML = `<div class="empty">Failed to load email: ${esc(err.message)}</div>`;
+      setStatus(err.message, "err");
+    }
+  }
+
+  function triggerSearch() {
+    clearTimeout(state.searchTimer);
+    state.searchTimer = setTimeout(() => {
+      state.searchQuery = $("filterInput").value.trim();
+      state.offset = 0;
+      loadEmails().catch((err) => setStatus(err.message, "err"));
+    }, 220);
+  }
+
+  $("filterInput").addEventListener("input", triggerSearch);
+  $("filterInput").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      $("filterInput").value = "";
+      triggerSearch();
+    }
+  });
+  $("scopeSelect").addEventListener("change", () => {
+    state.searchScope = $("scopeSelect").value;
+    if (state.searchQuery.length > 0) {
+      state.offset = 0;
+      loadEmails().catch((err) => setStatus(err.message, "err"));
+    }
+  });
+  $("prevBtn").addEventListener("click", () => {
+    state.offset = Math.max(0, state.offset - PAGE_SIZE);
+    loadEmails();
+  });
+  $("nextBtn").addEventListener("click", () => {
+    if (state.offset + PAGE_SIZE < state.total) {
+      state.offset += PAGE_SIZE;
+      loadEmails();
+    }
+  });
+  function renderAutoReadBtn() {
+    const btn = $("autoReadBtn");
+    btn.classList.toggle("on", state.autoRead);
+    $("autoReadLabel").textContent = state.autoRead ? "Auto-read: ON" : "Auto-read: OFF";
+  }
+
+  renderAutoReadBtn();
+  $("autoReadBtn").addEventListener("click", () => {
+    state.autoRead = !state.autoRead;
+    localStorage.setItem("cairn_auto_read", state.autoRead ? "1" : "0");
+    renderAutoReadBtn();
+    if (!state.autoRead) {
+      cancelAutoRead();
+      setStatus("Auto-read disabled");
+    } else {
+      setStatus("Auto-read enabled", "ok");
+      if (state.currentEmail) scheduleAutoRead(state.currentEmail);
+    }
+  });
+
+  function clearPendingKey() {
+    state.pendingKey = "";
+    if (state.pendingKeyTimer) {
+      clearTimeout(state.pendingKeyTimer);
+      state.pendingKeyTimer = null;
+    }
+  }
+
+  function stepEmail(delta) {
+    if (state.emails.length === 0) return;
+    let idx = state.emails.findIndex(
+      (e) => e.id === state.selectedId && e.account === state.selectedAccount && e.mailbox === state.selectedMailbox
+    );
+    if (idx === -1) {
+      idx = delta >= 0 ? 0 : state.emails.length - 1;
+    } else {
+      idx = Math.max(0, Math.min(state.emails.length - 1, idx + delta));
+    }
+    const target = state.emails[idx];
+    selectEmail(target.id, target.account, target.mailbox);
+  }
+
+  function jumpEmail(idx) {
+    if (state.emails.length === 0) return;
+    const clamped = Math.max(0, Math.min(state.emails.length - 1, idx));
+    const target = state.emails[clamped];
+    selectEmail(target.id, target.account, target.mailbox);
+  }
+
+  function changePage(delta) {
+    const nextOffset = state.offset + delta * PAGE_SIZE;
+    if (nextOffset < 0 || nextOffset >= state.total) return;
+    state.offset = nextOffset;
+    loadEmails();
+  }
+
+  const PANES = ["sidebarPane", "listPane", "reader"];
+
+  function applyLayout() {
+    const app = $("app");
+    app.classList.toggle("sidebar-hidden", state.sidebarHidden);
+    app.style.setProperty("--sidebar-w", state.sidebarWidth + "px");
+    app.style.setProperty("--list-w", state.listWidth + "px");
+    if (state.sidebarHidden && state.focusedPane === 0) {
+      setFocusedPane(1);
+    }
+  }
+
+  function toggleSidebar() {
+    state.sidebarHidden = !state.sidebarHidden;
+    localStorage.setItem("cairn_sidebar_hidden", state.sidebarHidden ? "1" : "0");
+    applyLayout();
+  }
+
+  function setupResizer(handleId, options) {
+    const handle = $(handleId);
+    handle.addEventListener("dblclick", () => {
+      state[options.stateKey] = options.defaultWidth;
+      localStorage.setItem(options.storageKey, String(options.defaultWidth));
+      applyLayout();
+    });
+    handle.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = state[options.stateKey];
+      handle.classList.add("dragging");
+      document.body.classList.add("resizing");
+
+      const onMove = (ev) => {
+        const delta = ev.clientX - startX;
+        const nextW = Math.max(options.min, Math.min(options.max, startW + delta));
+        state[options.stateKey] = nextW;
+        $("app").style.setProperty(options.cssVar, nextW + "px");
+      };
+      const onUp = () => {
+        handle.classList.remove("dragging");
+        document.body.classList.remove("resizing");
+        localStorage.setItem(options.storageKey, String(state[options.stateKey]));
+        document.removeEventListener("mousemove", onMove);
+        document.removeEventListener("mouseup", onUp);
+      };
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+    });
+  }
+
+  applyLayout();
+  $("toggleSidebarBtn").addEventListener("click", toggleSidebar);
+  setupResizer("sidebarResizer", {
+    stateKey: "sidebarWidth",
+    storageKey: "cairn_sidebar_w",
+    cssVar: "--sidebar-w",
+    defaultWidth: 230,
+    min: 160,
+    max: 460,
+  });
+  setupResizer("listResizer", {
+    stateKey: "listWidth",
+    storageKey: "cairn_list_w",
+    cssVar: "--list-w",
+    defaultWidth: 340,
+    min: 240,
+    max: 680,
+  });
+
+  function setFocusedPane(idx) {
+    const minPane = state.sidebarHidden ? 1 : 0;
+    const clamped = Math.max(minPane, Math.min(PANES.length - 1, idx));
+    state.focusedPane = clamped;
+    PANES.forEach((id, i) => {
+      const el = $(id);
+      if (el) el.classList.toggle("focused", i === clamped);
+    });
+    if (clamped === 0) {
+      focusSidebarItem(state.sidebarIndex);
+    }
+  }
+
+  function getSidebarItems() {
+    return Array.from($("sidebarPane").querySelectorAll(".nav-item"));
+  }
+
+  function focusSidebarItem(idx) {
+    const items = getSidebarItems();
+    if (items.length === 0) return;
+    const clamped = Math.max(0, Math.min(items.length - 1, idx));
+    state.sidebarIndex = clamped;
+    items[clamped].focus({ preventScroll: false });
+    items[clamped].scrollIntoView({ block: "nearest" });
+  }
+
+  function stepSidebar(delta) {
+    const items = getSidebarItems();
+    if (items.length === 0) return;
+    const activeIdx = items.indexOf(document.activeElement);
+    const cur = activeIdx >= 0 ? activeIdx : state.sidebarIndex;
+    focusSidebarItem(cur + delta);
+  }
+
+  function scrollReader(delta) {
+    const pre = document.querySelector("#readerBody .text-body");
+    if (pre) {
+      pre.scrollBy({ top: delta, behavior: "smooth" });
+      return;
+    }
+    const iframe = document.querySelector("#readerBody .html-frame");
+    if (iframe && iframe.contentWindow) {
+      try { iframe.contentWindow.scrollBy({ top: delta, behavior: "smooth" }); } catch {}
+    }
+  }
+
+  function scrollReaderEdge(bottom) {
+    const pre = document.querySelector("#readerBody .text-body");
+    if (pre) {
+      pre.scrollTo({ top: bottom ? pre.scrollHeight : 0, behavior: "smooth" });
+      return;
+    }
+    const iframe = document.querySelector("#readerBody .html-frame");
+    if (iframe && iframe.contentWindow) {
+      try {
+        const doc = iframe.contentDocument;
+        const h = doc && doc.documentElement ? doc.documentElement.scrollHeight : 999999;
+        iframe.contentWindow.scrollTo({ top: bottom ? h : 0, behavior: "smooth" });
+      } catch {}
+    }
+  }
+
+  PANES.forEach((id, i) => {
+    $(id).addEventListener("mousedown", () => {
+      if (state.focusedPane !== i) {
+        state.focusedPane = i;
+        PANES.forEach((pid, pi) => $(pid).classList.toggle("focused", pi === i));
+      }
+    });
+  });
+
+  function isEditableTarget(el) {
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+  }
+
+  function shortcutKey(e) {
+    const raw = e.key || "";
+    // Normal ASCII shortcut characters work directly (preserves non-QWERTY layouts like Dvorak/Colemak).
+    if (raw.length === 1 && raw.charCodeAt(0) >= 0x20 && raw.charCodeAt(0) <= 0x7e) {
+      return raw;
+    }
+    // Common full-width punctuation emitted by Chinese IMEs directly.
+    if (raw === "？") return "?";
+    if (raw === "【") return "[";
+    if (raw === "】") return "]";
+    if (raw === "、") return "/";
+    // Fall back to physical key code when IME reports "Process" / "Unidentified" / non-ASCII.
+    const c = e.code || "";
+    if (c.startsWith("Key") && c.length === 4) {
+      const ch = c[3];
+      return e.shiftKey ? ch.toUpperCase() : ch.toLowerCase();
+    }
+    if (c.startsWith("Digit") && c.length === 6) {
+      const d = c[5];
+      if (d === "8" && e.shiftKey) return "*";
+      return d;
+    }
+    if (c === "Slash") return e.shiftKey ? "?" : "/";
+    if (c === "BracketLeft") return "[";
+    if (c === "BracketRight") return "]";
+    return raw;
+  }
+
+  function handleKeydown(e) {
+    if (e.ctrlKey && !e.metaKey && !e.altKey) {
+      const ck = shortcutKey(e).toLowerCase();
+      if (ck === "h" || ck === "l" || e.code === "KeyH" || e.code === "KeyL") {
+        const isRight = (ck === "l" || e.code === "KeyL");
+        e.preventDefault();
+        clearPendingKey();
+        if (!$("helpModal").hidden || !$("queueModal").hidden || !$("composeModal").hidden) return;
+        if (isEditableTarget(document.activeElement)) document.activeElement.blur();
+        if (state.focusedPane === 2) window.focus();
+        setFocusedPane(state.focusedPane + (isRight ? 1 : -1));
+        return;
+      }
+      return;
+    }
+
+    if (e.metaKey || e.altKey) return;
+
+    if (e.key === "Escape" || e.code === "Escape") {
+      clearPendingKey();
+      if (!$("helpModal").hidden) { $("helpModal").hidden = true; return; }
+      if (!$("queueModal").hidden) {
+        if (state.queuePreview) {
+          state.queuePreview = null;
+          renderQueueModal();
+        } else {
+          $("queueModal").hidden = true;
+        }
+        return;
+      }
+      if (!$("composeModal").hidden) { closeComposeModal(); return; }
+      if (isEditableTarget(document.activeElement)) {
+        document.activeElement.blur();
+      }
+      return;
+    }
+
+    if (isEditableTarget(e.target)) return;
+
+    const k = shortcutKey(e);
+
+    // Helix/Vim `g` chord: `gg` (top), `ge` (bottom)
+    if (state.pendingKey === "g") {
+      clearPendingKey();
+      if (k === "g") {
+        e.preventDefault();
+        if (state.focusedPane === 0) focusSidebarItem(0);
+        else if (state.focusedPane === 2) scrollReaderEdge(false);
+        else jumpEmail(0);
+        return;
+      }
+      if (k === "e") {
+        e.preventDefault();
+        if (state.focusedPane === 0) focusSidebarItem(getSidebarItems().length - 1);
+        else if (state.focusedPane === 2) scrollReaderEdge(true);
+        else jumpEmail(state.emails.length - 1);
+        return;
+      }
+    }
+
+    if (k === "g") {
+      clearPendingKey();
+      state.pendingKey = "g";
+      state.pendingKeyTimer = setTimeout(clearPendingKey, 600);
+      return;
+    }
+
+    if (k === "?") {
+      e.preventDefault();
+      $("helpModal").hidden = !$("helpModal").hidden;
+      return;
+    }
+
+    if (!$("helpModal").hidden || !$("composeModal").hidden) return;
+
+    if (k === "q") {
+      e.preventDefault();
+      const modal = $("queueModal");
+      state.queuePreview = null;
+      modal.hidden = !modal.hidden;
+      if (!modal.hidden) loadQueue().then(renderQueueModal);
+      return;
+    }
+
+    if (!$("queueModal").hidden) return;
+
+    if (k === "j" || k === "ArrowDown") {
+      e.preventDefault();
+      if (state.focusedPane === 0) stepSidebar(1);
+      else if (state.focusedPane === 2) scrollReader(140);
+      else stepEmail(1);
+      return;
+    }
+    if (k === "k" || k === "ArrowUp") {
+      e.preventDefault();
+      if (state.focusedPane === 0) stepSidebar(-1);
+      else if (state.focusedPane === 2) scrollReader(-140);
+      else stepEmail(-1);
+      return;
+    }
+    if (k === "G") {
+      e.preventDefault();
+      if (state.focusedPane === 0) focusSidebarItem(getSidebarItems().length - 1);
+      else if (state.focusedPane === 2) scrollReaderEdge(true);
+      else jumpEmail(state.emails.length - 1);
+      return;
+    }
+    if ((k === "o" || k === "Enter") && state.focusedPane === 0) {
+      const items = getSidebarItems();
+      const active = items[state.sidebarIndex];
+      if (active) { e.preventDefault(); active.click(); }
+      return;
+    }
+    if (k === "n") { e.preventDefault(); stepEmail(1); return; }
+    if (k === "p") { e.preventDefault(); stepEmail(-1); return; }
+    if (k === "h" || k === "[") { e.preventDefault(); changePage(-1); return; }
+    if (k === "l" || k === "]") { e.preventDefault(); changePage(1); return; }
+    if (k === "J") { e.preventDefault(); scrollReader(140); return; }
+    if (k === "K") { e.preventDefault(); scrollReader(-140); return; }
+    if (k === "/") { e.preventDefault(); $("filterInput").focus(); $("filterInput").select(); return; }
+    if (k === "c") { e.preventDefault(); openCompose(); return; }
+    if (k === "S") { e.preventDefault(); runSync(false); return; }
+    if (k === "A") { e.preventDefault(); runSync(true); return; }
+    if (k === "u" && state.lastUndo) { e.preventDefault(); undoLastAction(); return; }
+
+    if (k === "0") { e.preventDefault(); selectAllInboxes(); return; }
+    if (k === "b") { e.preventDefault(); toggleSidebar(); return; }
+    if (k === "a") {
+      if (state.accounts.length === 0) return;
+      e.preventDefault();
+      if (state.unifiedInbox) {
+        selectAccount(state.accounts[0].name);
+      } else {
+        const curIdx = state.accounts.findIndex((acc) => acc.name === state.account);
+        const nextIdx = (curIdx + 1) % state.accounts.length;
+        selectAccount(state.accounts[nextIdx].name);
+      }
+      return;
+    }
+    if (k >= "1" && k <= "9") {
+      const idx = parseInt(k, 10) - 1;
+      if (idx < state.mailboxes.length) {
+        e.preventDefault();
+        selectMailbox(state.mailboxes[idx].name);
+      }
+      return;
+    }
+
+    const m = state.currentEmail;
+    if (!m) return;
+
+    if (k === "R") { e.preventDefault(); openReply(m); return; }
+    if (k === "r") {
+      e.preventDefault();
+      toggleFlag(m, "\\Seen", !(m.flags || []).includes("\\Seen"));
+      return;
+    }
+    if (k === "s" || k === "*") {
+      e.preventDefault();
+      toggleFlag(m, "\\Flagged", !(m.flags || []).includes("\\Flagged"));
+      return;
+    }
+    if (k === "d") { e.preventDefault(); deleteCurrentEmail(m); return; }
+    if (k === "e") { e.preventDefault(); archiveCurrentEmail(m); return; }
+    if (k === "v") {
+      e.preventDefault();
+      state.viewMode = state.viewMode === "html" ? "text" : "html";
+      renderReader();
+      return;
+    }
+    if (k === "i") {
+      if (m.html_body && /https?:\/\//i.test(m.html_body)) {
+        e.preventDefault();
+        state.allowRemoteImages = !state.allowRemoteImages;
+        renderReader();
+        setStatus(state.allowRemoteImages ? "Remote images enabled for this email" : "Remote images blocked", "ok");
+      }
+      return;
+    }
+  }
+
+  document.addEventListener("keydown", handleKeydown);
+
+  function populateComposeAccounts(selectedAccount) {
+    const sel = $("composeAccount");
+    sel.innerHTML = "";
+    for (const acc of state.accounts) {
+      const opt = document.createElement("option");
+      opt.value = acc.name;
+      opt.textContent = formatAccountName(acc.name);
+      if (acc.name === selectedAccount) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  }
+
+  function extractComposeBody(m) {
+    if (m.text_body) return m.text_body;
+    if (m.html_body) {
+      try {
+        const doc = new DOMParser().parseFromString(m.html_body, "text/html");
+        return (doc.body && doc.body.textContent) || "";
+      } catch {
+        return "";
+      }
+    }
+    return "";
+  }
+
+  const COMPOSE_AUTOSAVE_KEY = "cairn_compose_autosave";
+
+  function loadComposeAutosave() {
+    try {
+      const raw = localStorage.getItem(COMPOSE_AUTOSAVE_KEY);
+      if (!raw) return null;
+      const d = JSON.parse(raw);
+      if (!d || typeof d !== "object") return null;
+      if (!d.to && !d.cc && !d.subject && !(d.body || "").trim()) return null;
+      return d;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearComposeAutosave() {
+    if (state.composeAutosaveTimer) {
+      clearTimeout(state.composeAutosaveTimer);
+      state.composeAutosaveTimer = null;
+    }
+    state.composeDirty = false;
+    try {
+      localStorage.removeItem(COMPOSE_AUTOSAVE_KEY);
+    } catch {}
+    const bar = $("composeAutosaveBar");
+    if (bar) bar.hidden = true;
+  }
+
+  function persistComposeAutosave(showHint = true) {
+    if ($("composeModal").hidden || !state.composeDirty) return;
+    const to = $("composeTo").value.trim();
+    const cc = $("composeCc").value.trim();
+    const subject = $("composeSubject").value.trim();
+    const body = $("composeBody").value;
+    if (!to && !cc && !subject && !body.trim()) {
+      clearComposeAutosave();
+      if (showHint) $("composeHint").textContent = "";
+      return;
+    }
+    const now = new Date();
+    const payload = {
+      account: $("composeAccount").value,
+      to,
+      cc,
+      subject,
+      body,
+      title: $("composeTitle").textContent || "New Email",
+      inReplyTo: state.composeInReplyTo || "",
+      references: state.composeReferences || "",
+      editingDraft: state.editingDraft || null,
+      editingQueueHandle: state.editingQueueHandle || null,
+      updatedAt: now.toISOString(),
+    };
+    try {
+      localStorage.setItem(COMPOSE_AUTOSAVE_KEY, JSON.stringify(payload));
+      if (showHint) {
+        const hhmmss = now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        $("composeHint").textContent = `Auto-saved locally at ${hhmmss}`;
+      }
+    } catch {}
+  }
+
+  function scheduleComposeAutosave() {
+    state.composeDirty = true;
+    if (state.composeAutosaveTimer) clearTimeout(state.composeAutosaveTimer);
+    state.composeAutosaveTimer = setTimeout(() => {
+      state.composeAutosaveTimer = null;
+      persistComposeAutosave(true);
+    }, 500);
+  }
+
+  function flushComposeAutosave() {
+    if (state.composeAutosaveTimer) {
+      clearTimeout(state.composeAutosaveTimer);
+      state.composeAutosaveTimer = null;
+      persistComposeAutosave(false);
+    }
+  }
+
+  function closeComposeModal() {
+    flushComposeAutosave();
+    $("composeModal").hidden = true;
+  }
+
+  function openCompose(opts = {}) {
+    clearPendingKey();
+    if (state.composeAutosaveTimer) {
+      clearTimeout(state.composeAutosaveTimer);
+      state.composeAutosaveTimer = null;
+    }
+    const isFresh = !opts.to && !opts.cc && !opts.subject && !opts.body && !opts.editingDraft && !opts.editingQueueHandle;
+    const saved = isFresh ? loadComposeAutosave() : null;
+    const src = saved || opts;
+
+    const acc = src.account || state.account || (state.accounts[0] && state.accounts[0].name) || "gmail";
+    populateComposeAccounts(acc);
+    $("composeTitle").textContent = src.title || "New Email";
+    $("composeTo").value = src.to || "";
+    $("composeCc").value = src.cc || "";
+    $("composeSubject").value = src.subject || "";
+    $("composeBody").value = src.body || "";
+    $("composeHint").textContent = "";
+    state.composeInReplyTo = src.inReplyTo || "";
+    state.composeReferences = src.references || "";
+    state.editingDraft = src.editingDraft || null;
+    state.editingQueueHandle = src.editingQueueHandle || null;
+    state.composeDirty = Boolean(saved);
+
+    if (saved) {
+      const ts = formatQueueTime(saved.updatedAt);
+      $("composeAutosaveMsg").textContent = ts ? `Restored unsaved draft (${ts})` : "Restored unsaved draft";
+      $("composeAutosaveBar").hidden = false;
+    } else {
+      $("composeAutosaveBar").hidden = true;
+    }
+
+    $("composeModal").hidden = false;
+    setTimeout(() => {
+      if (src.to || src.editingDraft || src.editingQueueHandle || saved) $("composeBody").focus();
+      else $("composeTo").focus();
+    }, 0);
+  }
+
+  function openDraft(m) {
+    openCompose({
+      title: "Edit Draft",
+      account: m.account,
+      to: m.to || "",
+      cc: m.cc || "",
+      subject: m.subject || "",
+      body: extractComposeBody(m),
+      inReplyTo: findEmailHeader(m, "In-Reply-To"),
+      references: findEmailHeader(m, "References"),
+      editingDraft: { account: m.account, mailbox: m.mailbox, id: m.id },
+    });
+  }
+
+  function findEmailHeader(m, name) {
+    const lower = name.toLowerCase();
+    const hdr = (m.headers || []).find((h) => (h.name || "").toLowerCase() === lower);
+    return hdr ? hdr.value : "";
+  }
+
+  function openReply(m) {
+    const replyTo = findEmailHeader(m, "Reply-To") || m.from || "";
+    const rawSubj = m.subject || "";
+    const subj = /^re:/i.test(rawSubj.trim()) ? rawSubj : `Re: ${rawSubj}`;
+    const msgId = m.message_id || "";
+    const prevRefs = findEmailHeader(m, "References");
+    const refs = [prevRefs, msgId].filter(Boolean).join(" ").trim();
+    const snippet = (m.text_body || "")
+      .split(/\r?\n/)
+      .slice(0, 40)
+      .map((line) => "> " + line)
+      .join("\n");
+    const body = snippet ? `\n\nOn ${m.date || ""}, ${m.from || ""} wrote:\n${snippet}\n` : "";
+    openCompose({
+      title: "Reply",
+      account: m.account,
+      to: replyTo,
+      subject: subj,
+      body,
+      inReplyTo: msgId,
+      references: refs,
+    });
+  }
+
+  function setComposeBusy(busy) {
+    $("saveDraftBtn").disabled = busy;
+    $("queueSendBtn").disabled = busy;
+    $("sendNowBtn").disabled = busy;
+  }
+
+  async function cleanupReplacedComposeItem() {
+    const oldDraft = state.editingDraft;
+    const oldQ = state.editingQueueHandle;
+    state.editingDraft = null;
+    state.editingQueueHandle = null;
+    if (oldDraft) {
+      await api(
+        `/accounts/${encodeURIComponent(oldDraft.account)}/emails/${oldDraft.id}?mailbox=${encodeURIComponent(oldDraft.mailbox)}`,
+        { method: "DELETE" }
+      );
+      if (state.currentEmail && state.currentEmail.account === oldDraft.account && state.currentEmail.mailbox === oldDraft.mailbox && state.currentEmail.id === oldDraft.id) {
+        state.currentEmail = null;
+        renderReader();
+      }
+    }
+    if (oldQ) {
+      await api(
+        `/accounts/${encodeURIComponent(oldQ.account)}/queue/${encodeURIComponent(oldQ.handle)}`,
+        { method: "DELETE" }
+      );
+    }
+  }
+
+  async function saveDraftFromCompose() {
+    const account = $("composeAccount").value;
+    const to = $("composeTo").value.trim();
+    const cc = $("composeCc").value.trim();
+    const subject = $("composeSubject").value.trim();
+    const body = $("composeBody").value;
+    if (!to && !cc && !subject && !body.trim()) {
+      $("composeHint").textContent = "Write something before saving a draft.";
+      return;
+    }
+
+    setComposeBusy(true);
+    $("composeHint").textContent = "Saving draft...";
+    try {
+      await enqueueWrite(async () => {
+        await api(`/accounts/${encodeURIComponent(account)}/drafts`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            to,
+            cc,
+            subject,
+            body,
+            in_reply_to: state.composeInReplyTo,
+            references: state.composeReferences,
+          }),
+        });
+        await cleanupReplacedComposeItem();
+      });
+      clearComposeAutosave();
+      $("composeModal").hidden = true;
+      await loadAccounts();
+      await loadMailboxes();
+      await loadEmails();
+      await loadQueue();
+      setStatus(`Draft saved to ${formatAccountName(account)} queue (press q to inspect or Sync to push)`, "ok");
+    } catch (err) {
+      $("composeHint").textContent = "Save draft failed: " + err.message;
+      setStatus("Save draft failed: " + err.message, "err");
+    } finally {
+      setComposeBusy(false);
+    }
+  }
+
+  async function submitCompose(syncAfter) {
+    const account = $("composeAccount").value;
+    const to = $("composeTo").value.trim();
+    const cc = $("composeCc").value.trim();
+    const subject = $("composeSubject").value.trim();
+    const body = $("composeBody").value;
+    if (!to) {
+      $("composeHint").textContent = "Recipient 'To' is required.";
+      $("composeTo").focus();
+      return;
+    }
+
+    setComposeBusy(true);
+    $("composeHint").textContent = syncAfter ? "Queueing & syncing via SMTP..." : "Queueing email...";
+    try {
+      await enqueueWrite(async () => {
+        await api(`/accounts/${encodeURIComponent(account)}/send`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            to,
+            cc,
+            subject,
+            body,
+            in_reply_to: state.composeInReplyTo,
+            references: state.composeReferences,
+          }),
+        });
+        await cleanupReplacedComposeItem();
+      });
+      clearComposeAutosave();
+      $("composeModal").hidden = true;
+      await loadQueue();
+      if (syncAfter) {
+        await api(`/accounts/${encodeURIComponent(account)}/sync`, { method: "POST" });
+        await loadAccounts();
+        await loadMailboxes();
+        await loadEmails();
+        await loadQueue();
+        setStatus(`Sent via ${formatAccountName(account)}`, "ok");
+      } else {
+        await loadEmails();
+        setStatus(`Queued send via ${formatAccountName(account)} (click Sync or q to inspect)`, "ok");
+      }
+    } catch (err) {
+      $("composeHint").textContent = "Send failed: " + err.message;
+      setStatus("Send failed: " + err.message, "err");
+    } finally {
+      setComposeBusy(false);
+    }
+  }
+
+  $("composeBtn").addEventListener("click", () => openCompose());
+  $("closeComposeBtn").addEventListener("click", closeComposeModal);
+  $("composeModal").addEventListener("click", (e) => {
+    if (e.target === $("composeModal")) closeComposeModal();
+  });
+  $("discardAutosaveBtn").addEventListener("click", () => {
+    clearComposeAutosave();
+    $("composeTitle").textContent = "New Email";
+    $("composeTo").value = "";
+    $("composeCc").value = "";
+    $("composeSubject").value = "";
+    $("composeBody").value = "";
+    state.composeInReplyTo = "";
+    state.composeReferences = "";
+    state.editingDraft = null;
+    state.editingQueueHandle = null;
+    $("composeHint").textContent = "Discarded local draft";
+    $("composeTo").focus();
+  });
+  ["composeAccount", "composeTo", "composeCc", "composeSubject", "composeBody"].forEach((id) => {
+    $(id).addEventListener(id === "composeAccount" ? "change" : "input", scheduleComposeAutosave);
+  });
+  window.addEventListener("beforeunload", flushComposeAutosave);
+  $("saveDraftBtn").addEventListener("click", saveDraftFromCompose);
+  $("queueSendBtn").addEventListener("click", () => submitCompose(false));
+  $("sendNowBtn").addEventListener("click", () => submitCompose(true));
+  $("composeModal").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      submitCompose(false);
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      saveDraftFromCompose();
+    }
+  });
+
+  $("allInboxesBtn").addEventListener("click", selectAllInboxes);
+  $("helpBtn").addEventListener("click", () => { $("helpModal").hidden = !$("helpModal").hidden; });
+  $("closeHelpBtn").addEventListener("click", () => { $("helpModal").hidden = true; });
+  $("helpModal").addEventListener("click", (e) => {
+    if (e.target === $("helpModal")) $("helpModal").hidden = true;
+  });
+  $("resetTokenBtn").addEventListener("click", () => {
+    localStorage.removeItem("cairn_token");
+    state.token = "";
+    $("helpModal").hidden = true;
+    setStatus("Saved API token cleared", "ok");
+  });
+  $("undoToastBtn").addEventListener("click", undoLastAction);
+  $("undoToastClose").addEventListener("click", hideUndoToast);
+
+  $("syncBtn").addEventListener("click", () => runSync(false));
+  $("queueBtn").addEventListener("click", async () => {
+    state.queuePreview = null;
+    $("queueModal").hidden = false;
+    await loadQueue();
+    renderQueueModal();
+  });
+  $("closeQueueBtn").addEventListener("click", () => { state.queuePreview = null; $("queueModal").hidden = true; });
+  $("queueModal").addEventListener("click", (e) => {
+    if (e.target === $("queueModal")) { state.queuePreview = null; $("queueModal").hidden = true; }
+  });
+  $("refreshQueueBtn").addEventListener("click", loadQueue);
+  $("applyLocalBtn").addEventListener("click", () => runSync(true));
+  $("syncNowBtn").addEventListener("click", () => runSync(false));
+
+  (async () => {
+    try {
+      setStatus("Loading...");
+      await loadAccounts();
+      await loadMailboxes();
+      await loadEmails();
+      await loadQueue();
+      if (!state.unifiedInbox) await refreshUnifiedInboxCounts();
+      setStatus("Ready", "ok");
+    } catch (err) {
+      setStatus(err.message, "err");
+      $("emailList").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    }
+  })();
+})();
+</script>
+</body>
+</html>
