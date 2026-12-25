@@ -12,6 +12,13 @@ pub const EventHub = struct {
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
     version: u64 = 1,
+    waiters: ?*Waiter = null,
+
+    pub const Waiter = struct {
+        wake_fd: std.posix.fd_t,
+        next: ?*Waiter = null,
+        prev: ?*Waiter = null,
+    };
 
     pub fn current(self: *EventHub, io: Io) u64 {
         self.mutex.lockUncancelable(io);
@@ -19,9 +26,40 @@ pub const EventHub = struct {
         return self.version;
     }
 
+    /// Registers an event-based waiter (non-blocking pipe write-end) and returns
+    /// the current version atomically so no subsequent `notify()` can be missed.
+    pub fn addWaiter(self: *EventHub, io: Io, waiter: *Waiter) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        waiter.prev = null;
+        waiter.next = self.waiters;
+        if (self.waiters) |head| head.prev = waiter;
+        self.waiters = waiter;
+        return self.version;
+    }
+
+    pub fn removeWaiter(self: *EventHub, io: Io, waiter: *Waiter) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (waiter.prev) |p| {
+            p.next = waiter.next;
+        } else if (self.waiters == waiter) {
+            self.waiters = waiter.next;
+        }
+        if (waiter.next) |n| {
+            n.prev = waiter.prev;
+        }
+        waiter.prev = null;
+        waiter.next = null;
+    }
+
     pub fn notify(self: *EventHub, io: Io) void {
         self.mutex.lockUncancelable(io);
         self.version += 1;
+        var it = self.waiters;
+        while (it) |w| : (it = w.next) {
+            signalWakeFd(w.wake_fd);
+        }
         self.mutex.unlock(io);
         self.cond.broadcast(io);
     }
@@ -37,6 +75,15 @@ pub const EventHub = struct {
         return self.version;
     }
 };
+
+fn signalWakeFd(fd: std.posix.fd_t) void {
+    const byte = [1]u8{1};
+    if (builtin.os.tag == .linux) {
+        _ = std.os.linux.write(fd, &byte, byte.len);
+    } else {
+        _ = std.c.write(fd, &byte, byte.len);
+    }
+}
 
 const FileSig = struct {
     exists: bool = false,
@@ -280,18 +327,46 @@ fn watchInotify(io: Io, store_root: []const u8, db_path: []const u8, wal_path: [
     }
 }
 
+const InotifyEventBounds = struct {
+    name_start: usize,
+    name_end: usize,
+    next_offset: usize,
+};
+
+fn inotifyEventBounds(offset: usize, bytes_len: usize, header_size: usize, ev_len: u32) ?InotifyEventBounds {
+    if (offset > bytes_len or bytes_len - offset < header_size) return null;
+    const rem = bytes_len - offset - header_size;
+    const len: usize = ev_len;
+    if (len > rem) return null;
+    const name_start = offset + header_size;
+    const name_end = name_start + len;
+    return .{
+        .name_start = name_start,
+        .name_end = name_end,
+        .next_offset = name_end,
+    };
+}
+
 fn inotifyHasDbEvent(bytes: []const u8) bool {
     if (builtin.os.tag != .linux) return false;
     const linux = std.os.linux;
     var offset: usize = 0;
     while (offset + @sizeOf(linux.inotify_event) <= bytes.len) {
+        if (!mem.isAligned(@intFromPtr(bytes[offset..].ptr), @alignOf(linux.inotify_event))) break;
         const ev: *const linux.inotify_event = @ptrCast(@alignCast(bytes[offset..].ptr));
-        if (ev.getName()) |name| {
-            if (mem.eql(u8, name, "pimdir.db") or mem.eql(u8, name, "pimdir.db-wal")) {
-                return true;
+        if (ev.len > bytes.len - offset - @sizeOf(linux.inotify_event)) break;
+        const bounds = inotifyEventBounds(offset, bytes.len, @sizeOf(linux.inotify_event), ev.len) orelse break;
+        if (ev.len > 0) {
+            const name_area = bytes[bounds.name_start..bounds.name_end];
+            if (mem.findScalar(u8, name_area, 0) != null) {
+                if (ev.getName()) |name| {
+                    if (mem.eql(u8, name, "pimdir.db") or mem.eql(u8, name, "pimdir.db-wal")) {
+                        return true;
+                    }
+                }
             }
         }
-        offset += @sizeOf(linux.inotify_event) + ev.len;
+        offset = bounds.next_offset;
     }
     return false;
 }
@@ -316,4 +391,48 @@ test "EventHub notifies waiting consumers with monotonic versions" {
     try std.testing.expectEqual(@as(u64, 1), v0);
     hub.notify(io);
     try std.testing.expectEqual(@as(u64, 2), hub.waitForChange(io, v0, 1));
+}
+
+test "inotifyEventBounds rejects truncated or overflowing event lengths" {
+    const hdr_size = 16;
+    try std.testing.expectEqual(@as(?InotifyEventBounds, null), inotifyEventBounds(0, 15, hdr_size, 0));
+    try std.testing.expectEqual(@as(?InotifyEventBounds, null), inotifyEventBounds(0, 20, hdr_size, 8));
+    try std.testing.expectEqual(@as(?InotifyEventBounds, null), inotifyEventBounds(0, 32, hdr_size, std.math.maxInt(u32)));
+
+    const ok = inotifyEventBounds(0, 32, hdr_size, 16).?;
+    try std.testing.expectEqual(@as(usize, 16), ok.name_start);
+    try std.testing.expectEqual(@as(usize, 32), ok.name_end);
+    try std.testing.expectEqual(@as(usize, 32), ok.next_offset);
+
+    const zero_len = inotifyEventBounds(0, 16, hdr_size, 0).?;
+    try std.testing.expectEqual(@as(usize, 16), zero_len.next_offset);
+}
+
+test "inotifyHasDbEvent safely handles truncated and valid Linux events" {
+    if (builtin.os.tag != .linux) return;
+    const linux = std.os.linux;
+
+    const EvBuf = extern struct {
+        hdr: linux.inotify_event,
+        name: [16]u8,
+    };
+
+    var truncated: EvBuf = .{
+        .hdr = .{ .wd = 1, .mask = 0, .cookie = 0, .len = 64 },
+        .name = @splat(0),
+    };
+    const trunc_bytes = mem.asBytes(&truncated);
+    try std.testing.expect(!inotifyHasDbEvent(trunc_bytes));
+
+    var no_nul: EvBuf = .{
+        .hdr = .{ .wd = 1, .mask = 0, .cookie = 0, .len = 16 },
+        .name = "pimdir.db_______".*,
+    };
+    try std.testing.expect(!inotifyHasDbEvent(mem.asBytes(&no_nul)));
+
+    var valid_wal: EvBuf = .{
+        .hdr = .{ .wd = 1, .mask = 0, .cookie = 0, .len = 16 },
+        .name = "pimdir.db-wal\x00\x00\x00".*,
+    };
+    try std.testing.expect(inotifyHasDbEvent(mem.asBytes(&valid_wal)));
 }

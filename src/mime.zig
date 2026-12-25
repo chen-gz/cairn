@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const mem = std.mem;
 const ascii = std.ascii;
 const Allocator = mem.Allocator;
@@ -199,15 +200,15 @@ fn parseEntity(
     const cid_raw = findHeader(headers, "Content-ID");
 
     if (startsWithIgnoreCase(media_type, "multipart/")) {
-        if (extractParam(ct_raw, "boundary")) |boundary_raw| {
-            const boundary = try arena.dupe(u8, boundary_raw);
-            defer arena.free(boundary);
-            try parseMultipart(arena, body, boundary, email, attachments, inlines, depth + 1);
+        if (try extractParamAlloc(arena, ct_raw, "boundary")) |boundary_raw| {
+            try parseMultipart(arena, body, boundary_raw, email, attachments, inlines, depth + 1);
             return;
         }
         // Malformed multipart/* without boundary: keep text if empty instead of making an unnamed attachment.
         if (email.text_body == null and body.len > 0) {
-            email.text_body = try decodeBody(arena, body, cte);
+            const decoded_fallback = try decodeBody(arena, body, cte);
+            const charset = (try extractParamAlloc(arena, ct_raw, "charset")) orelse "";
+            email.text_body = try convertToUtf8(arena, decoded_fallback, charset);
         }
         return;
     }
@@ -216,9 +217,9 @@ fn parseEntity(
 
     const disp_trimmed = mem.trim(u8, disp_raw, " \t");
     const is_attachment = startsWithIgnoreCase(disp_trimmed, "attachment");
-    const filename = if (extractParam(disp_raw, "filename")) |f|
+    const filename = if (try extractParamAlloc(arena, disp_raw, "filename")) |f|
         try decodeEncodedWords(arena, f)
-    else if (extractParam(ct_raw, "name")) |n|
+    else if (try extractParamAlloc(arena, ct_raw, "name")) |n|
         try decodeEncodedWords(arena, n)
     else
         null;
@@ -247,7 +248,7 @@ fn parseEntity(
         return;
     }
 
-    const charset = extractParam(ct_raw, "charset") orelse "";
+    const charset = (try extractParamAlloc(arena, ct_raw, "charset")) orelse "";
 
     if (ascii.eqlIgnoreCase(media_type, "text/plain")) {
         if (email.text_body == null) {
@@ -258,9 +259,15 @@ fn parseEntity(
             email.html_body = try convertToUtf8(arena, decoded, charset);
         }
     } else if (ascii.eqlIgnoreCase(media_type, "message/rfc822")) {
-        // Leave nested message bodies ignored unless no text/html body exists.
-        if (email.text_body == null) {
+        // Record forwarded message as an attachment when a body already exists; otherwise use as fallback body.
+        if (email.text_body == null and email.html_body == null) {
             email.text_body = try convertToUtf8(arena, decoded, charset);
+        } else {
+            try attachments.append(arena, .{
+                .filename = filename orelse "unnamed",
+                .content_type = try arena.dupe(u8, media_type),
+                .size = decoded.len,
+            });
         }
     } else {
         try attachments.append(arena, .{
@@ -292,9 +299,9 @@ fn parseMultipart(
 
         if (found_first) {
             var part_end = next_idx;
-            if (part_end >= 2 and body[part_end - 2] == '\r' and body[part_end - 1] == '\n') {
+            if (part_end >= pos + 2 and body[part_end - 2] == '\r' and body[part_end - 1] == '\n') {
                 part_end -= 2;
-            } else if (part_end >= 1 and body[part_end - 1] == '\n') {
+            } else if (part_end >= pos + 1 and body[part_end - 1] == '\n') {
                 part_end -= 1;
             }
             const part = body[pos..part_end];
@@ -346,9 +353,12 @@ pub fn extractMediaType(content_type: []const u8) []const u8 {
     return mem.trim(u8, content_type[0..semi], " \t");
 }
 
-/// Extracts a named parameter (e.g. `boundary`, `filename`, `name`) from a header value,
-/// respecting quoted strings that may contain semicolons or escaped characters.
-pub fn extractParam(header_value: []const u8, param_name: []const u8) ?[]const u8 {
+const ExtractedParam = struct {
+    val: []const u8,
+    quoted: bool,
+};
+
+fn extractParamRaw(header_value: []const u8, param_name: []const u8) ?ExtractedParam {
     var i: usize = 0;
     // Skip primary value up to the first unquoted ';'.
     while (i < header_value.len and header_value[i] != ';') : (i += 1) {}
@@ -368,7 +378,9 @@ pub fn extractParam(header_value: []const u8, param_name: []const u8) ?[]const u
         while (i < header_value.len and (header_value[i] == ' ' or header_value[i] == '\t')) : (i += 1) {}
 
         var val: []const u8 = "";
+        var quoted = false;
         if (i < header_value.len and header_value[i] == '"') {
+            quoted = true;
             i += 1;
             const val_start = i;
             var escaped = false;
@@ -397,9 +409,42 @@ pub fn extractParam(header_value: []const u8, param_name: []const u8) ?[]const u
         }
         if (i < header_value.len and header_value[i] == ';') i += 1;
 
-        if (ascii.eqlIgnoreCase(name, param_name)) return val;
+        if (ascii.eqlIgnoreCase(name, param_name)) {
+            return .{ .val = val, .quoted = quoted };
+        }
     }
     return null;
+}
+
+/// Extracts a named parameter (e.g. `boundary`, `filename`, `name`) from a header value,
+/// respecting quoted strings that may contain semicolons or escaped characters.
+pub fn extractParam(header_value: []const u8, param_name: []const u8) ?[]const u8 {
+    const p = extractParamRaw(header_value, param_name) orelse return null;
+    return p.val;
+}
+
+fn extractParamAlloc(arena: Allocator, header_value: []const u8, param_name: []const u8) ParseError!?[]const u8 {
+    const p = extractParamRaw(header_value, param_name) orelse return null;
+    if (!p.quoted or mem.findScalar(u8, p.val, '\\') == null) {
+        return p.val;
+    }
+    return try unescapeQuotedParam(arena, p.val);
+}
+
+fn unescapeQuotedParam(arena: Allocator, raw: []const u8) ParseError![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '\\' and i + 1 < raw.len) {
+            try out.append(arena, raw[i + 1]);
+            i += 2;
+        } else {
+            try out.append(arena, raw[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(arena);
 }
 
 pub fn decodeBody(arena: Allocator, body: []const u8, transfer_encoding: []const u8) ParseError![]const u8 {
@@ -492,7 +537,8 @@ pub fn decodeEncodedWords(arena: Allocator, input: []const u8) ParseError![]cons
         i += 1;
     }
 
-    return out.toOwnedSlice(arena);
+    const raw_out = try out.toOwnedSlice(arena);
+    return sanitizeUtf8(arena, raw_out);
 }
 
 const EncodedWordResult = struct {
@@ -501,14 +547,15 @@ const EncodedWordResult = struct {
 };
 
 fn parseEncodedWord(arena: Allocator, slice: []const u8) ?EncodedWordResult {
-    // Format: =?charset?encoding?encoded_text?=
+    // Format: =?charset[*language]?encoding?encoded_text?=
     if (!mem.startsWith(u8, slice, "=?")) return null;
     const q1 = mem.findScalarPos(u8, slice, 2, '?') orelse return null;
     const q2 = mem.findScalarPos(u8, slice, q1 + 1, '?') orelse return null;
     if (q2 != q1 + 2) return null; // Encoding must be single char ('B' or 'Q').
     const end = mem.findPos(u8, slice, q2 + 1, "?=") orelse return null;
 
-    const charset = slice[2..q1];
+    const raw_charset = slice[2..q1];
+    const charset = if (mem.findScalar(u8, raw_charset, '*')) |star| raw_charset[0..star] else raw_charset;
     const encoding = ascii.toUpper(slice[q1 + 1]);
     const payload = slice[q2 + 1 .. end];
 
@@ -548,16 +595,133 @@ fn isLatin1OrWin1252(charset_raw: []const u8) bool {
         ascii.eqlIgnoreCase(cs, "win-1252");
 }
 
+fn isUtf8OrAscii(charset_raw: []const u8) bool {
+    const cs = mem.trim(u8, charset_raw, " \t\"'");
+    return cs.len == 0 or
+        ascii.eqlIgnoreCase(cs, "utf-8") or
+        ascii.eqlIgnoreCase(cs, "utf8") or
+        ascii.eqlIgnoreCase(cs, "us-ascii") or
+        ascii.eqlIgnoreCase(cs, "ascii");
+}
+
 /// Converts decoded body/header bytes from `charset` to valid UTF-8.
-/// Handles ISO-8859-1 / Latin-1 / Windows-1252 (matching WHATWG email/HTML rules),
-/// and replaces any remaining invalid UTF-8 bytes with U+FFFD so JSON serialization
-/// never degrades `[]const u8` fields into integer arrays.
+/// Handles ISO-8859-1 / Latin-1 / Windows-1252 natively, legacy charsets
+/// (GB2312 / GBK / GB18030 / Big5 / Shift_JIS / EUC-JP / EUC-KR / etc.) via
+/// system `iconv` when enabled, and replaces any remaining invalid UTF-8 bytes
+/// with U+FFFD so JSON serialization never degrades `[]const u8` fields into integer arrays.
 pub fn convertToUtf8(arena: Allocator, input: []const u8, charset: []const u8) ParseError![]const u8 {
     if (isAllAscii(input)) return input;
     if (isLatin1OrWin1252(charset)) {
         return decodeWindows1252(arena, input);
     }
+    if (!isUtf8OrAscii(charset)) {
+        if (build_options.use_iconv) {
+            if (try decodeWithIconv(arena, input, charset)) |converted| {
+                return converted;
+            }
+        }
+    }
     return sanitizeUtf8(arena, input);
+}
+
+const iconv_t = *anyopaque;
+const iconv_err: iconv_t = @ptrFromInt(std.math.maxInt(usize));
+const iconv_failed: usize = std.math.maxInt(usize);
+
+extern "c" fn iconv_open(tocode: [*:0]const u8, fromcode: [*:0]const u8) iconv_t;
+extern "c" fn iconv(cd: iconv_t, inbuf: ?*?[*]const u8, inbytesleft: *usize, outbuf: ?*?[*]u8, outbytesleft: *usize) usize;
+extern "c" fn iconv_close(cd: iconv_t) c_int;
+
+fn normalizeIconvCharset(arena: Allocator, charset_raw: []const u8) ParseError![]const [:0]const u8 {
+    const cs = mem.trim(u8, charset_raw, " \t\"'");
+    if (ascii.eqlIgnoreCase(cs, "gb2312") or
+        ascii.eqlIgnoreCase(cs, "csgb2312") or
+        ascii.eqlIgnoreCase(cs, "gb_2312") or
+        ascii.eqlIgnoreCase(cs, "gb_2312-80") or
+        ascii.eqlIgnoreCase(cs, "gbk") or
+        ascii.eqlIgnoreCase(cs, "cp936") or
+        ascii.eqlIgnoreCase(cs, "ms936") or
+        ascii.eqlIgnoreCase(cs, "x-gbk"))
+    {
+        return &.{ "GB18030", "GBK", "GB2312" };
+    }
+    if (ascii.eqlIgnoreCase(cs, "big5") or ascii.eqlIgnoreCase(cs, "csbig5") or ascii.eqlIgnoreCase(cs, "big5-hkscs")) {
+        return &.{ "BIG5-HKSCS", "BIG5" };
+    }
+    if (ascii.eqlIgnoreCase(cs, "shift_jis") or ascii.eqlIgnoreCase(cs, "shift-jis") or ascii.eqlIgnoreCase(cs, "sjis") or ascii.eqlIgnoreCase(cs, "x-sjis")) {
+        return &.{ "CP932", "SHIFT_JIS" };
+    }
+    if (ascii.eqlIgnoreCase(cs, "ks_c_5601-1987") or ascii.eqlIgnoreCase(cs, "ks_c_5601-1989") or ascii.eqlIgnoreCase(cs, "ksc5601") or ascii.eqlIgnoreCase(cs, "x-euc-kr")) {
+        return &.{ "EUC-KR", "CP949" };
+    }
+    const z = try arena.alloc(u8, cs.len + 1);
+    @memcpy(z[0..cs.len], cs);
+    z[cs.len] = 0;
+    const list = try arena.alloc([:0]const u8, 1);
+    list[0] = z[0..cs.len :0];
+    return list;
+}
+
+fn decodeWithIconv(arena: Allocator, input: []const u8, charset: []const u8) ParseError!?[]const u8 {
+    if (input.len == 0) return input;
+    const candidates = try normalizeIconvCharset(arena, charset);
+    var cd: iconv_t = iconv_err;
+    for (candidates) |cand| {
+        cd = iconv_open("UTF-8", cand.ptr);
+        if (cd != iconv_err) break;
+    }
+    if (cd == iconv_err) return null;
+    defer _ = iconv_close(cd);
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, input.len * 2 + 16);
+
+    var in_ptr: ?[*]const u8 = input.ptr;
+    var in_left: usize = input.len;
+
+    while (in_left > 0) {
+        if (out.capacity - out.items.len < 16) {
+            try out.ensureTotalCapacity(arena, out.capacity + @max(in_left * 2, 64));
+        }
+        const avail = out.capacity - out.items.len;
+        var out_ptr: ?[*]u8 = out.items.ptr + out.items.len;
+        var out_left: usize = avail;
+        const rc = iconv(cd, &in_ptr, &in_left, &out_ptr, &out_left);
+        out.items.len += avail - out_left;
+        if (rc != iconv_failed) break;
+
+        const err_no = std.c._errno().*;
+        if (err_no == @intFromEnum(std.c.E.@"2BIG")) {
+            try out.ensureTotalCapacity(arena, out.capacity * 2 + 64);
+            continue;
+        }
+        if (err_no == @intFromEnum(std.c.E.ILSEQ) or err_no == @intFromEnum(std.c.E.INVAL)) {
+            try out.appendSlice(arena, "\xEF\xBF\xBD");
+            if (in_ptr) |p| in_ptr = p + 1;
+            in_left -= 1;
+            continue;
+        }
+        break;
+    }
+
+    // Flush any remaining shift-state bytes (e.g. ISO-2022-JP).
+    while (true) {
+        if (out.capacity - out.items.len < 16) {
+            try out.ensureTotalCapacity(arena, out.capacity + 64);
+        }
+        const avail = out.capacity - out.items.len;
+        var out_ptr: ?[*]u8 = out.items.ptr + out.items.len;
+        var out_left: usize = avail;
+        const rc = iconv(cd, null, &in_left, &out_ptr, &out_left);
+        out.items.len += avail - out_left;
+        if (rc == iconv_failed and std.c._errno().* == @intFromEnum(std.c.E.@"2BIG")) {
+            try out.ensureTotalCapacity(arena, out.capacity * 2 + 64);
+            continue;
+        }
+        break;
+    }
+
+    return try sanitizeUtf8(arena, try out.toOwnedSlice(arena));
 }
 
 fn isAllAscii(input: []const u8) bool {
@@ -826,6 +990,26 @@ test "convert iso-8859-1 and windows-1252 emails and headers to valid UTF-8" {
     try std.testing.expectEqualStrings("ok\xEF\xBF\xBDbad", sanitized);
 }
 
+test "decode GB2312/GBK/GB18030 RFC 2047 header and body via iconv" {
+    if (!build_options.use_iconv) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw =
+        "From: =?gb2312?B?v7XE3SDB9Q==?= <connie-l@outlook.com>\r\n" ++
+        "Subject: =?GBK?B?suLK1A==?=\r\n" ++
+        "Content-Type: text/plain; charset=\"gb2312\"\r\n" ++
+        "Content-Transfer-Encoding: base64\r\n" ++
+        "\r\n" ++
+        "v7XE3SDB9Q==\r\n";
+
+    const email = try parseEmail(arena, raw);
+    try std.testing.expectEqualStrings("康妮 刘 <connie-l@outlook.com>", email.from);
+    try std.testing.expectEqualStrings("测试", email.subject);
+    try std.testing.expectEqualStrings("康妮 刘", email.text_body.?);
+}
+
 test "inline cid images render as data URIs and stay out of attachments" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -860,4 +1044,134 @@ test "inline cid images render as data URIs and stay out of attachments" {
     try std.testing.expect(mem.find(u8, email.html_body.?, "src=\"data:image/png;base64,iVBORw==\"") != null);
     // Prefix match must not rewrite cid:logo@example.com2.
     try std.testing.expect(mem.find(u8, email.html_body.?, "src=\"cid:logo@example.com2\"") != null);
+}
+
+test "parseMultipart handles empty back-to-back parts without panicking" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_][]const u8{
+        "Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\n--B--\r\n",
+        "Content-Type: multipart/mixed; boundary=\"B\"\n\n--B\n--B--\n",
+        "Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\n--B\r\n",
+        "Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\n--B\r\nContent-Type: text/plain\r\n\r\nHi\r\n--B--\r\n",
+    };
+
+    for (cases) |raw| {
+        const email = try parseEmail(arena, raw);
+        try std.testing.expect(email.text_body != null);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(email.text_body.?));
+    }
+}
+
+test "decodeEncodedWords enforces valid UTF-8 and strips RFC 2231 language suffix" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const malformed = try decodeEncodedWords(arena, "bad=?x\xFF");
+    try std.testing.expect(std.unicode.utf8ValidateSlice(malformed));
+    try std.testing.expectEqualStrings("bad=?x\xEF\xBF\xBD", malformed);
+
+    const mixed = try decodeEncodedWords(arena, "=?UTF-8?Q?hi?= \xFF =?UTF-8?Q?ok?=");
+    try std.testing.expect(std.unicode.utf8ValidateSlice(mixed));
+    try std.testing.expectEqualStrings("hi \xEF\xBF\xBD ok", mixed);
+
+    const rfc2231 = try decodeEncodedWords(arena, "=?ISO-8859-1*en?Q?2=D7?=");
+    try std.testing.expectEqualStrings("2×", rfc2231);
+
+    const win_lang = try decodeEncodedWords(arena, "=?windows-1252*en-US?Q?=93hello=94?=");
+    try std.testing.expectEqualStrings("“hello”", win_lang);
+}
+
+test "malformed multipart without boundary sanitizes and converts fallback body to valid UTF-8" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw_invalid_utf8 =
+        "Subject: Broken\r\n" ++
+        "Content-Type: multipart/mixed\r\n" ++
+        "\r\n" ++
+        "raw\xFFbody";
+    const email_utf8 = try parseEmail(arena, raw_invalid_utf8);
+    try std.testing.expect(email_utf8.text_body != null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(email_utf8.text_body.?));
+    try std.testing.expectEqualStrings("raw\xEF\xBF\xBDbody", email_utf8.text_body.?);
+
+    const raw_latin1 =
+        "Subject: Broken Latin1\r\n" ++
+        "Content-Type: multipart/mixed; charset=iso-8859-1\r\n" ++
+        "Content-Transfer-Encoding: quoted-printable\r\n" ++
+        "\r\n" ++
+        "2=D7=A0item";
+    const email_latin1 = try parseEmail(arena, raw_latin1);
+    try std.testing.expectEqualStrings("2×\u{00A0}item", email_latin1.text_body.?);
+}
+
+test "extractParam preserves signature while parseEntity unescapes quoted filename and name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const disp = "attachment; filename=\"a\\\"b\\\\c.txt\"";
+    try std.testing.expectEqualStrings("a\\\"b\\\\c.txt", extractParam(disp, "filename").?);
+
+    const raw =
+        "Subject: Escaped Filename\r\n" ++
+        "Content-Type: multipart/mixed; boundary=\"B\"\r\n" ++
+        "\r\n" ++
+        "--B\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "\r\n" ++
+        "hello\r\n" ++
+        "--B\r\n" ++
+        "Content-Type: application/octet-stream; name=\"x\\\"y\\\\z.bin\"\r\n" ++
+        "Content-Disposition: attachment; filename=\"a\\\"b\\\\c.txt\"\r\n" ++
+        "\r\n" ++
+        "data\r\n" ++
+        "--B\r\n" ++
+        "Content-Type: application/octet-stream; name=\"n\\\"m\\\\k.bin\"\r\n" ++
+        "\r\n" ++
+        "123\r\n" ++
+        "--B--\r\n";
+
+    const email = try parseEmail(arena, raw);
+    try std.testing.expectEqual(@as(usize, 2), email.attachments.len);
+    try std.testing.expectEqualStrings("a\"b\\c.txt", email.attachments[0].filename);
+    try std.testing.expectEqualStrings("n\"m\\k.bin", email.attachments[1].filename);
+}
+
+test "message/rfc822 attached or forwarded parts are recorded in attachments" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw =
+        "Subject: Fwd: Report\r\n" ++
+        "Content-Type: multipart/mixed; boundary=\"FWD\"\r\n" ++
+        "\r\n" ++
+        "--FWD\r\n" ++
+        "Content-Type: text/plain; charset=utf-8\r\n" ++
+        "\r\n" ++
+        "See attached message.\r\n" ++
+        "--FWD\r\n" ++
+        "Content-Type: message/rfc822\r\n" ++
+        "\r\n" ++
+        "From: bob@example.com\r\nSubject: Inner\r\n\r\nInner body\r\n" ++
+        "--FWD\r\n" ++
+        "Content-Type: message/rfc822; name=\"inner.eml\"\r\n" ++
+        "Content-Disposition: attachment; filename=\"fwd.eml\"\r\n" ++
+        "\r\n" ++
+        "From: carol@example.com\r\n\r\nHi\r\n" ++
+        "--FWD--\r\n";
+
+    const email = try parseEmail(arena, raw);
+    try std.testing.expectEqualStrings("See attached message.", email.text_body.?);
+    try std.testing.expectEqual(@as(usize, 2), email.attachments.len);
+    try std.testing.expectEqualStrings("unnamed", email.attachments[0].filename);
+    try std.testing.expectEqualStrings("message/rfc822", email.attachments[0].content_type);
+    try std.testing.expectEqualStrings("fwd.eml", email.attachments[1].filename);
+    try std.testing.expectEqualStrings("message/rfc822", email.attachments[1].content_type);
 }

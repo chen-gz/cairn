@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Cairn</title>
+<script>
+  try {
+    const t = localStorage.getItem("cairn_theme");
+    if (t === "dark" || t === "light") document.documentElement.dataset.theme = t;
+  } catch {}
+</script>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231e3a8a'/%3E%3Cstop offset='100%25' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Crect x='12' y='6.5' width='8' height='4.8' rx='2.4' fill='%2393c5fd'/%3E%3Crect x='9.5' y='12.6' width='13' height='5.4' rx='2.7' fill='%23e0e7ff'/%3E%3Crect x='6.5' y='19.3' width='19' height='6.2' rx='3.1' fill='%23ffffff'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="/assets/styles.css?v=3" />
+<link rel="stylesheet" href="/assets/mobile.css?v=2" />
+</head>
+<body>
+<div id="app" class="app">
+  <aside id="sidebarPane" class="pane sidebar">
+    <div class="sidebar-header">
+      <div class="sidebar-brand-row">
+        <span class="brand" aria-label="Cairn">
+          <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+            <defs>
+              <linearGradient id="cairnMarkGrad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#1e3a8a" />
+                <stop offset="100%" stop-color="#2563eb" />
+              </linearGradient>
+            </defs>
+            <rect width="32" height="32" rx="8" fill="url(#cairnMarkGrad)" />
+            <rect x="12" y="6.5" width="8" height="4.8" rx="2.4" fill="#93c5fd" />
+            <rect x="9.5" y="12.6" width="13" height="5.4" rx="2.7" fill="#e0e7ff" />
+            <rect x="6.5" y="19.3" width="19" height="6.2" rx="3.1" fill="#ffffff" />
+          </svg>
+          <span class="brand-text">Cairn</span>
+        </span>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button id="settingsBtn" class="header-icon-btn" type="button" title="Settings" aria-label="Settings">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09c-.658.003-1.25.396-1.51 1z"/></svg>
+          </button>
+          <button id="helpBtn" class="header-icon-btn" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+          <button id="mobileDrawerCloseBtn" class="header-icon-btn mobile-drawer-close" type="button" aria-label="Close menu">✕</button>
+        </div>
+      </div>
+      <div class="sidebar-actions">
+        <button id="composeBtn" class="primary" title="Compose email (c)" style="flex:1;">Compose</button>
+        <button id="queueBtn" title="Pending local queue (q)" style="flex:1;">Queue <span id="queueCount">0</span></button>
+        <button id="syncBtn" title="Run neverest sync (S)">Sync</button>
+      </div>
+    </div>
+    <div style="padding:0 8px 6px;">
+      <button id="allInboxesBtn" class="nav-item active" type="button" title="Combined Inbox from all accounts (0)">
+        <span class="nav-name">All Inboxes</span>
+        <span id="allInboxesBadge" class="badge">0</span>
+      </button>
+    </div>
+    <div class="section-label">Accounts</div>
+    <div id="accounts" class="accounts"></div>
+    <div class="section-label">Mailboxes</div>
+    <div id="mailboxes" class="mailboxes"></div>
+    <div id="status" class="status-bar">Ready</div>
+  </aside>
+
+  <div id="drawerBackdrop" class="drawer-backdrop" aria-hidden="true"></div>
+
+  <div id="sidebarResizer" class="resizer" title="Drag to resize sidebar (double-click to reset)"></div>
+
+  <section id="listPane" class="pane list-pane focused">
+    <div class="list-header">
+      <div class="list-title-row">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+          <button id="toggleSidebarBtn" class="sidebar-toggle-btn" type="button" title="Toggle sidebar (b)">☰</button>
+          <span id="listTitle" class="list-title">INBOX</span>
+        </div>
+        <div class="pills">
+          <span id="listMeta" class="list-meta"></span>
+          <button id="mobileComposeBtn" class="primary mobile-compose-btn" type="button" title="Compose email" aria-label="Compose email">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            <span>New</span>
+          </button>
+        </div>
+      </div>
+      <div class="search-row">
+        <input id="filterInput" class="search-input" type="search" placeholder="Search subject, sender, recipient..." title="Global search (Cmd+K, Ctrl+K, or /)" />
+        <select id="scopeSelect" class="scope-select" title="Search scope">
+          <option value="all" selected>All</option>
+          <option value="account">Account</option>
+          <option value="mailbox">Mailbox</option>
+        </select>
+      </div>
+    </div>
+    <div id="emailList" class="email-list">
+      <div class="empty">Loading...</div>
+    </div>
+    <div class="pagination">
+      <button id="prevBtn" disabled>Prev</button>
+      <span id="pageInfo">-</span>
+      <button id="nextBtn" disabled>Next</button>
+    </div>
+  </section>
+
+  <div id="listResizer" class="resizer" title="Drag to resize email list (double-click to reset)"></div>
+
+  <main id="reader" class="pane reader-pane">
+    <div class="empty">Select an email to read</div>
+  </main>
+</div>
+
+<div id="queueModal" class="modal-backdrop" hidden>
+  <div class="modal">
+    <div class="modal-header">
+      <span class="modal-title" id="queueModalTitle">Pending Queue</span>
+      <button id="closeQueueBtn">Close</button>
+    </div>
+    <div class="modal-body" id="queueBody"></div>
+    <div class="modal-footer">
+      <button id="applyLocalBtn" title="Run neverest sync --queue-only (offline)">Apply Local</button>
+      <div class="pills">
+        <button id="refreshQueueBtn">Refresh</button>
+        <button id="syncNowBtn" class="primary">Sync Now</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="composeModal" class="modal-backdrop" hidden>
+  <div class="modal" style="width:min(680px,100%);">
+    <div class="modal-header">
+      <span class="modal-title" id="composeTitle">New Email</span>
+      <button id="closeComposeBtn" type="button">Close</button>
+    </div>
+    <div class="modal-body">
+      <div id="composeAutosaveBar" class="compose-autosave-bar" hidden>
+        <span id="composeAutosaveMsg"></span>
+        <button id="discardAutosaveBtn" class="autosave-discard-btn" type="button">Discard</button>
+      </div>
+      <div id="composeHtmlBar" class="compose-html-bar" hidden>
+        <label class="compose-html-toggle">
+          <input id="composeIncludeHtml" type="checkbox" checked />
+          <span>Include original HTML (multipart/alternative)</span>
+        </label>
+        <span class="list-meta">Plain text above is sent alongside HTML</span>
+      </div>
+      <div class="compose-form">
+        <div class="compose-row">
+          <label for="composeAccount">From</label>
+          <select id="composeAccount" class="compose-input"></select>
+        </div>
+        <div class="compose-row">
+          <label for="composeTo">To</label>
+          <input id="composeTo" class="compose-input" type="text" placeholder="recipient@example.com" />
+        </div>
+        <div class="compose-row">
+          <label for="composeCc">Cc</label>
+          <input id="composeCc" class="compose-input" type="text" placeholder="optional" />
+        </div>
+        <div class="compose-row">
+          <label for="composeSubject">Subject</label>
+          <input id="composeSubject" class="compose-input" type="text" placeholder="Subject" />
+        </div>
+        <textarea id="composeBody" class="compose-textarea" placeholder="Write your message... (Ctrl+Enter or Cmd+Enter to queue send)"></textarea>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <span id="composeHint" class="list-meta"></span>
+      <div class="pills">
+        <button id="saveDraftBtn" type="button" title="Save draft locally (Ctrl+S / Cmd+S)">Save Draft</button>
+        <button id="queueSendBtn" type="button">Queue Send</button>
+        <button id="sendNowBtn" class="primary" type="button">Send &amp; Sync</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="searchModal" class="modal-backdrop search-modal-backdrop" hidden>
+  <div class="modal search-modal" role="dialog" aria-modal="true" aria-label="Global Search">
+    <div class="search-modal-head">
+      <svg class="search-modal-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <input id="globalSearchInput" class="search-modal-input" type="search" placeholder="Search emails across all accounts..." autocomplete="off" spellcheck="false" />
+      <button id="closeSearchModalBtn" type="button" style="padding:3px 9px;font-size:12px;">Esc</button>
+    </div>
+    <div class="search-modal-scopes">
+      <div id="globalSearchScopes" class="search-scope-chips"></div>
+      <span id="globalSearchMeta"></span>
+    </div>
+    <div id="globalSearchResults" class="search-modal-results"></div>
+    <div class="search-modal-foot">
+      <div class="search-modal-hints">
+        <span><kbd>↑↓</kbd> Navigate</span>
+        <span><kbd>Enter</kbd> Open</span>
+        <span><kbd>Shift+Enter</kbd> Show in list</span>
+        <span><kbd>Esc</kbd> Close</span>
+      </div>
+      <button id="globalSearchViewAllBtn" class="search-view-all-btn" type="button" hidden>View all in list</button>
+    </div>
+  </div>
+</div>
+
+<div id="helpModal" class="modal-backdrop" hidden>
+  <div class="modal" style="width:min(720px,100%);">
+    <div class="modal-header">
+      <span class="modal-title">Keyboard Shortcuts (Vim / Helix)</span>
+      <button id="closeHelpBtn">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="shortcut-sections">
+        <div>
+          <h3 class="shortcut-group-title">Navigation &amp; Layout</h3>
+          <div class="shortcut-grid">
+            <kbd>Ctrl+h / Ctrl+l</kbd><span>Switch left / middle / right pane</span>
+            <kbd>b</kbd><span>Hide / show left sidebar</span>
+            <kbd>j / k</kbd><span>Move selection (or scroll reader)</span>
+            <kbd>gg / ge / G</kbd><span>Jump to top / bottom of pane</span>
+            <kbd>Enter / o</kbd><span>Activate highlighted sidebar item</span>
+            <kbd>n / p</kbd><span>Next / previous email</span>
+            <kbd>h / l</kbd><span>Previous / next page (also <kbd>[</kbd> / <kbd>]</kbd>)</span>
+            <kbd>J / K</kbd><span>Scroll reading pane down / up</span>
+          </div>
+        </div>
+        <div>
+          <h3 class="shortcut-group-title">Email Actions</h3>
+          <div class="shortcut-grid">
+            <kbd>c</kbd><span>Compose new email</span>
+            <kbd>R</kbd><span>Reply to current email</span>
+            <kbd>f</kbd><span>Forward current email</span>
+            <kbd>r</kbd><span>Toggle Read / Unread (<code>\Seen</code>)</span>
+            <kbd>s / *</kbd><span>Toggle Star / Unstar (<code>\Flagged</code>)</span>
+            <kbd>e</kbd><span>Archive (Archive / All Mail)</span>
+            <kbd>d</kbd><span>Delete (press twice in Trash)</span>
+            <kbd>u</kbd><span>Undo last archive / delete</span>
+            <kbd>v</kbd><span>Toggle HTML / Text view</span>
+            <kbd>i</kbd><span>Toggle remote images</span>
+          </div>
+        </div>
+        <div>
+          <h3 class="shortcut-group-title">Accounts &amp; Mailboxes</h3>
+          <div class="shortcut-grid">
+            <kbd>0</kbd><span>All Inboxes (combined view)</span>
+            <kbd>a</kbd><span>Switch to next account</span>
+            <kbd>1 - 9</kbd><span>Switch mailbox in account</span>
+          </div>
+        </div>
+        <div>
+          <h3 class="shortcut-group-title">Search, Sync &amp; Modals</h3>
+          <div class="shortcut-grid">
+            <kbd>Cmd+K / Ctrl+K / /</kbd><span>Open global search popup</span>
+            <kbd>q</kbd><span>Toggle pending queue modal</span>
+            <kbd>A</kbd><span>Apply local queue (offline)</span>
+            <kbd>S</kbd><span>Sync now (<code>neverest sync</code>)</span>
+            <kbd>Esc</kbd><span>Close modal / clear focus</span>
+            <kbd>?</kbd><span>Toggle this help</span>
+          </div>
+        </div>
+      </div>
+      <div style="margin-top:16px;padding-top:10px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <span class="list-meta">In Compose: <kbd>Ctrl+Enter</kbd> / <kbd>Cmd+Enter</kbd> queues send, <kbd>Ctrl+S</kbd> / <kbd>Cmd+S</kbd> saves draft (auto-saved locally).</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="settingsModal" class="modal-backdrop" hidden>
+  <div class="modal" style="width:min(480px,100%);">
+    <div class="modal-header">
+      <span class="modal-title">Settings</span>
+      <button id="closeSettingsBtn" type="button">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Theme</div>
+          <div class="settings-desc">Choose light, dark, or match your system appearance</div>
+        </div>
+        <div class="seg-group" role="group" aria-label="Theme">
+          <button type="button" class="seg-btn" data-theme-option="light">Light</button>
+          <button type="button" class="seg-btn" data-theme-option="dark">Dark</button>
+          <button type="button" class="seg-btn" data-theme-option="system">System</button>
+        </div>
+      </div>
+      <div id="menuBarSettingRow" class="settings-row" hidden>
+        <div>
+          <div class="settings-label">Menu Bar Icon</div>
+          <div class="settings-desc">Show Cairn status icon and unread count in the macOS menu bar</div>
+        </div>
+        <div class="seg-group" role="group" aria-label="Menu Bar Icon">
+          <button type="button" class="seg-btn" data-menubar-option="on">On</button>
+          <button type="button" class="seg-btn" data-menubar-option="off">Off</button>
+        </div>
+      </div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">API Token</div>
+          <div class="settings-desc">Clear saved Bearer token from local storage</div>
+        </div>
+        <button id="resetTokenBtn" type="button">Reset</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="undoToast" class="toast" hidden>
+  <span id="undoToastMsg" class="toast-msg"></span>
+  <button id="undoToastBtn" class="toast-btn">Undo (u)</button>
+  <button id="undoToastClose" class="toast-close" title="Dismiss">✕</button>
+</div>
+
+<script src="/assets/app.js?v=7" defer></script>
+</body>
+</html>

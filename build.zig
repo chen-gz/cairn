@@ -16,6 +16,20 @@ pub fn build(b: *std.Build) void {
     // between debug, safe, fast, and small. Here we do not
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
+    const use_libsqlite3 = b.option(
+        bool,
+        "libsqlite3",
+        "Link system libsqlite3 for in-process read-only SQLite queries (default: true for native targets)",
+    ) orelse target.query.isNative();
+    const use_iconv = b.option(
+        bool,
+        "iconv",
+        "Link system iconv for legacy charset transcoding such as GB2312/GBK/GB18030/Big5/Shift_JIS (default: true for native targets)",
+    ) orelse target.query.isNative();
+
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "use_libsqlite3", use_libsqlite3);
+    build_options.addOption(bool, "use_iconv", use_iconv);
     // It's also possible to define more custom flags to toggle optional features
     // of this build script using `b.option()`. All defined flags (including
     // target and optimize options) will be listed when running `zig build --help`
@@ -40,7 +54,20 @@ pub fn build(b: *std.Build) void {
         // which requires us to specify a target.
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options.createModule() },
+        },
     });
+    if (use_libsqlite3) {
+        mod.link_libc = true;
+        mod.linkSystemLibrary("sqlite3", .{});
+    }
+    if (use_iconv) {
+        mod.link_libc = true;
+        if (target.result.os.tag.isDarwin()) {
+            mod.linkSystemLibrary("iconv", .{});
+        }
+    }
 
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function

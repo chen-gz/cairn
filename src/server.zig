@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const http = std.http;
 const mem = std.mem;
@@ -8,11 +9,28 @@ const Allocator = mem.Allocator;
 const neverest = @import("neverest.zig");
 const watcher = @import("watcher.zig");
 
-const ui_html = @embedFile("ui.html");
-const max_request_body: usize = 64 * 1024; // 64 KiB
+pub const web_assets = struct {
+    pub const index_html = @embedFile("web/index.html");
+    pub const styles_css = @embedFile("web/styles.css");
+    pub const mobile_css = @embedFile("web/mobile.css");
+    pub const app_js =
+        "(() => {\n" ++
+        @embedFile("web/js/01-core.js") ++
+        @embedFile("web/js/02-reader.js") ++
+        @embedFile("web/js/03-queue.js") ++
+        @embedFile("web/js/04-actions.js") ++
+        @embedFile("web/js/05-layout.js") ++
+        @embedFile("web/js/06-search-modal.js") ++
+        @embedFile("web/js/07-shortcuts.js") ++
+        @embedFile("web/js/08-compose.js") ++
+        @embedFile("web/js/09-settings-init.js") ++
+        "})();\n";
+};
+const max_request_body: usize = 1024 * 1024; // 1 MiB
 const max_concurrent_conns: usize = 64;
 const max_sse_conns: usize = 16;
 const sse_heartbeat_secs: i64 = 25;
+const socket_io_timeout_ms: i32 = 30_000;
 
 pub const RequestHeaders = struct {
     authorization: ?[]const u8 = null,
@@ -22,10 +40,28 @@ pub const RequestHeaders = struct {
 };
 
 pub fn isLoopbackHost(host: []const u8) bool {
+    if (host.len == 0) return false;
     if (ascii.eqlIgnoreCase(host, "localhost")) return true;
-    if (mem.eql(u8, host, "::1") or mem.eql(u8, host, "[::1]")) return true;
-    if (mem.startsWith(u8, host, "127.")) return true;
+    if (Io.net.IpAddress.parseIp4(host, 0)) |addr| {
+        return addr.ip4.bytes[0] == 127;
+    } else |_| {}
+    const v6 = if (host[0] == '[') blk: {
+        if (host.len < 3 or host[host.len - 1] != ']') return false;
+        break :blk host[1 .. host.len - 1];
+    } else host;
+    if (Io.net.IpAddress.parseIp6(v6, 0)) |addr| {
+        const ipv6_loopback = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        return mem.eql(u8, &addr.ip6.bytes, &ipv6_loopback);
+    } else |_| {}
     return false;
+}
+
+pub fn normalizeListenHost(host: []const u8) []const u8 {
+    if (ascii.eqlIgnoreCase(host, "localhost")) return "127.0.0.1";
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        return host[1 .. host.len - 1];
+    }
+    return host;
 }
 
 pub const ServerConfig = struct {
@@ -33,6 +69,7 @@ pub const ServerConfig = struct {
     listen_port: u16 = 3579,
     store_root: []const u8,
     home_dir: []const u8 = "",
+    xdg_config_home: []const u8 = "",
     default_account: ?[]const u8 = null,
     api_token: ?[]const u8 = null,
     neverest_bin: []const u8 = "neverest",
@@ -58,6 +95,9 @@ pub const MoveEmailBody = struct {
 
 pub const Route = union(enum) {
     index,
+    styles_css,
+    mobile_css,
+    app_js,
     health,
     events,
     accounts,
@@ -163,7 +203,13 @@ pub const NeverestBackend = struct {
 
     fn listAccountsImpl(ctx: *anyopaque, arena: Allocator) anyerror![]neverest.AccountInfo {
         const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
-        return self.store.listAccounts(arena);
+        const accounts = try self.store.listAccounts(arena);
+        for (accounts) |*acc| {
+            const from = self.store.readFromHeader(arena, self.home_dir, acc.name) catch continue;
+            const bare = neverest.Store.extractBareEmail(from);
+            if (bare.len > 0) acc.email = bare;
+        }
+        return accounts;
     }
 
     fn listMailboxesImpl(ctx: *anyopaque, arena: Allocator, account: ?[]const u8) anyerror!MailboxesResult {
@@ -238,6 +284,9 @@ pub fn parseRoute(arena: Allocator, target: []const u8, method: http.Method) !Ro
         path_raw;
 
     if (mem.eql(u8, path, "/") or mem.eql(u8, path, "/index.html")) return .index;
+    if (mem.eql(u8, path, "/assets/styles.css")) return .styles_css;
+    if (mem.eql(u8, path, "/assets/mobile.css")) return .mobile_css;
+    if (mem.eql(u8, path, "/assets/app.js")) return .app_js;
     if (mem.eql(u8, path, "/health")) return .health;
     if (mem.eql(u8, path, "/events")) return .events;
     if (mem.eql(u8, path, "/accounts")) return .accounts;
@@ -403,23 +452,40 @@ pub fn dispatch(
         };
     }
 
-    if (route == .index) {
-        return .{
+    switch (route) {
+        .index => return .{
             .status = .ok,
-            .body = ui_html,
+            .body = web_assets.index_html,
             .content_type = "text/html; charset=utf-8",
-        };
-    }
-
-    if (route == .health) {
-        return .{
+        },
+        .styles_css => return .{
+            .status = .ok,
+            .body = web_assets.styles_css,
+            .content_type = "text/css; charset=utf-8",
+        },
+        .mobile_css => return .{
+            .status = .ok,
+            .body = web_assets.mobile_css,
+            .content_type = "text/css; charset=utf-8",
+        },
+        .app_js => return .{
+            .status = .ok,
+            .body = web_assets.app_js,
+            .content_type = "application/javascript; charset=utf-8",
+        },
+        .health => return .{
             .status = .ok,
             .body = "{\"status\":\"ok\"}",
-        };
+        },
+        else => {},
     }
 
     if (api_token) |expected| {
-        if (!checkBearerToken(headers.authorization, expected)) {
+        const authed = if (route == .events)
+            checkBearerToken(headers.authorization, expected) or checkQueryToken(arena, target, expected)
+        else
+            checkBearerToken(headers.authorization, expected);
+        if (!authed) {
             return .{
                 .status = .unauthorized,
                 .body = try jsonError(arena, "unauthorized"),
@@ -447,7 +513,12 @@ pub fn dispatch(
     }
 
     switch (route) {
-        .index, .health, .events => unreachable,
+        .index, .styles_css, .mobile_css, .app_js, .health => unreachable,
+        .events => return .{
+            .status = .ok,
+            .body = "",
+            .content_type = "text/event-stream; charset=utf-8",
+        },
         .not_found => return .{
             .status = .not_found,
             .body = try jsonError(arena, "not found"),
@@ -630,6 +701,24 @@ fn backendErrorResponse(arena: Allocator, err: anyerror) !Response {
             .body = try jsonError(arena, "invalid argument"),
         };
     }
+    if (err == neverest.StoreError.InvalidSqlInput) {
+        return .{
+            .status = .bad_request,
+            .body = try jsonError(arena, "invalid query parameter"),
+        };
+    }
+    if (err == neverest.StoreError.InvalidObjectHash) {
+        return .{
+            .status = .bad_request,
+            .body = try jsonError(arena, "invalid object hash"),
+        };
+    }
+    if (err == neverest.StoreError.SendConfigMissing) {
+        return .{
+            .status = .unprocessable_entity,
+            .body = try jsonError(arena, "sender address not configured; set email under [accounts.<name>] in himalaya config.toml"),
+        };
+    }
     return .{
         .status = .bad_gateway,
         .body = try jsonError(arena, @errorName(err)),
@@ -637,6 +726,9 @@ fn backendErrorResponse(arena: Allocator, err: anyerror) !Response {
 }
 
 pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
+    var db_pool = neverest.sqlite.Pool.init(gpa);
+    defer db_pool.deinit();
+
     var write_mutex: Io.Mutex = .init;
     var nv_backend: NeverestBackend = .{
         .home_dir = cfg.home_dir,
@@ -644,10 +736,12 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
             .io = io,
             .store_root = cfg.store_root,
             .default_account = cfg.default_account,
+            .xdg_config_home = cfg.xdg_config_home,
             .neverest_bin = cfg.neverest_bin,
             .himalaya_bin = cfg.himalaya_bin,
             .sqlite_bin = cfg.sqlite_bin,
             .write_mutex = &write_mutex,
+            .db_pool = &db_pool,
         },
     };
 
@@ -655,17 +749,21 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
     var active_sse: std.atomic.Value(usize) = .init(0);
     var event_hub: watcher.EventHub = .{};
 
+    const bind_host = normalizeListenHost(cfg.listen_host);
+    const addr = try Io.net.IpAddress.parse(bind_host, cfg.listen_port);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    var conn_group: Io.Group = .init;
+    defer conn_group.cancel(io);
+
     watcher.startStoreWatcher(gpa, io, cfg.store_root, &event_hub) catch |err| {
         std.log.warn("failed to start store watcher: {s}", .{@errorName(err)});
     };
 
-    const addr = try Io.net.IpAddress.parse(cfg.listen_host, cfg.listen_port);
-    var listener = try addr.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
-
     std.log.info(
-        "Cairn HTTP API listening on http://{s}:{d} (neverest store: {s})",
-        .{ cfg.listen_host, cfg.listen_port, cfg.store_root },
+        "Cairn HTTP API listening on http://{s}:{d} (neverest store: {s}, sqlite: {s})",
+        .{ cfg.listen_host, cfg.listen_port, cfg.store_root, if (neverest.sqlite.enabled) "in-process" else "cli" },
     );
 
     while (true) {
@@ -680,18 +778,96 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
             stream.close(io);
             continue;
         }
-        const thread = std.Thread.spawn(.{}, serveConnection, .{ gpa, io, stream, cfg.api_token, nv_backend.backend(), &active_conns, &active_sse, &event_hub }) catch |err| {
+        conn_group.concurrent(io, serveConnection, .{ gpa, io, stream, cfg.api_token, nv_backend.backend(), &active_conns, &active_sse, &event_hub }) catch |err| {
             _ = active_conns.fetchSub(1, .monotonic);
-            std.log.err("spawn failed: {s}", .{@errorName(err)});
+            std.log.err("concurrent dispatch failed: {s}", .{@errorName(err)});
             stream.close(io);
             continue;
         };
-        thread.detach();
     }
+}
+
+fn createWakePipe() ![2]std.posix.fd_t {
+    var fds: [2]std.posix.fd_t = undefined;
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const raw = linux.pipe2(&fds, .{ .NONBLOCK = true, .CLOEXEC = true });
+        if (@as(isize, @bitCast(raw)) < 0) return error.PipeFailed;
+        return fds;
+    } else {
+        if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+        errdefer {
+            _ = std.c.close(fds[0]);
+            _ = std.c.close(fds[1]);
+        }
+        for (fds) |fd| {
+            const fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+            if (fl < 0) return error.FcntlFailed;
+            const o_nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+            if (std.c.fcntl(fd, std.c.F.SETFL, fl | o_nonblock) < 0) return error.FcntlFailed;
+            const fd_fl = std.c.fcntl(fd, std.c.F.GETFD, @as(c_int, 0));
+            if (fd_fl < 0) return error.FcntlFailed;
+            if (std.c.fcntl(fd, std.c.F.SETFD, fd_fl | std.c.FD_CLOEXEC) < 0) return error.FcntlFailed;
+        }
+        return fds;
+    }
+}
+
+fn closeOsFd(fd: std.posix.fd_t) void {
+    if (builtin.os.tag == .linux) {
+        _ = std.os.linux.close(fd);
+    } else {
+        _ = std.c.close(fd);
+    }
+}
+
+fn drainWakePipe(fd: std.posix.fd_t) void {
+    var buf: [64]u8 = undefined;
+    while (true) {
+        if (builtin.os.tag == .linux) {
+            const raw = std.os.linux.read(fd, &buf, buf.len);
+            if (@as(isize, @bitCast(raw)) <= 0) break;
+        } else {
+            const rc = std.c.read(fd, &buf, buf.len);
+            if (rc <= 0) break;
+        }
+    }
+}
+
+fn isPeerReadableClosed(fd: Io.net.Socket.Handle, revents: i16) bool {
+    if ((revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) return true;
+    if ((revents & std.posix.POLL.IN) != 0) {
+        var peek_buf: [1]u8 = undefined;
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            const flags: u32 = linux.MSG.PEEK | linux.MSG.DONTWAIT;
+            const raw = linux.recvfrom(fd, &peek_buf, peek_buf.len, flags, null, null);
+            const rc: isize = @bitCast(raw);
+            if (rc == 0) return true;
+            if (rc < 0) {
+                return switch (linux.errno(raw)) {
+                    .AGAIN, .INTR => false,
+                    else => true,
+                };
+            }
+        } else {
+            const flags: u32 = std.c.MSG.PEEK | std.c.MSG.DONTWAIT;
+            const rc = std.c.recv(fd, &peek_buf, peek_buf.len, flags);
+            if (rc == 0) return true;
+            if (rc < 0) {
+                return switch (std.posix.errno(rc)) {
+                    .AGAIN, .INTR => false,
+                    else => true,
+                };
+            }
+        }
+    }
+    return false;
 }
 
 fn serveSse(
     io: Io,
+    fd: Io.net.Socket.Handle,
     writer: *Io.Writer,
     hub: *watcher.EventHub,
     active_sse: *std.atomic.Value(usize),
@@ -702,6 +878,8 @@ fn serveSse(
         writer.writeAll(
             "HTTP/1.1 503 Service Unavailable\r\n" ++
                 "Content-Type: application/json; charset=utf-8\r\n" ++
+                "X-Content-Type-Options: nosniff\r\n" ++
+                "Cache-Control: no-store\r\n" ++
                 "Connection: close\r\n" ++
                 "Content-Length: 31\r\n\r\n" ++
                 "{\"error\":\"too many SSE clients\"}",
@@ -711,9 +889,30 @@ fn serveSse(
     }
     defer _ = active_sse.fetchSub(1, .monotonic);
 
+    const wake_pipe = createWakePipe() catch {
+        writer.writeAll(
+            "HTTP/1.1 500 Internal Server Error\r\n" ++
+                "Content-Type: application/json; charset=utf-8\r\n" ++
+                "X-Content-Type-Options: nosniff\r\n" ++
+                "Cache-Control: no-store\r\n" ++
+                "Connection: close\r\n" ++
+                "Content-Length: 32\r\n\r\n" ++
+                "{\"error\":\"failed to open event\"}",
+        ) catch {};
+        writer.flush() catch {};
+        return;
+    };
+    defer closeOsFd(wake_pipe[0]);
+    defer closeOsFd(wake_pipe[1]);
+
+    var waiter: watcher.EventHub.Waiter = .{ .wake_fd = wake_pipe[1] };
+    var last_ver = hub.addWaiter(io, &waiter);
+    defer hub.removeWaiter(io, &waiter);
+
     writer.writeAll(
         "HTTP/1.1 200 OK\r\n" ++
             "Content-Type: text/event-stream; charset=utf-8\r\n" ++
+            "X-Content-Type-Options: nosniff\r\n" ++
             "Cache-Control: no-cache\r\n" ++
             "X-Accel-Buffering: no\r\n" ++
             "Connection: close\r\n\r\n" ++
@@ -721,23 +920,156 @@ fn serveSse(
     ) catch return;
     writer.flush() catch return;
 
-    var last_ver = hub.current(io);
+    var pfds = [_]std.posix.pollfd{
+        .{ .fd = wake_pipe[0], .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    const heartbeat_ms: i32 = @intCast(sse_heartbeat_secs * 1000);
     while (true) {
-        const next_ver = hub.waitForChange(io, last_ver, sse_heartbeat_secs);
-        if (next_ver != last_ver) {
-            last_ver = next_ver;
-            var msg_buf: [64]u8 = undefined;
-            const msg = std.fmt.bufPrint(&msg_buf, "event: change\ndata: {{\"v\":{d}}}\n\n", .{next_ver}) catch return;
-            writer.writeAll(msg) catch return;
-            writer.flush() catch return;
-        } else {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        const ready = std.posix.poll(&pfds, heartbeat_ms) catch return;
+        if (ready == 0) {
             writer.writeAll(": ping\n\n") catch return;
             writer.flush() catch return;
+            continue;
+        }
+        if (pfds[1].revents != 0 and isPeerReadableClosed(fd, pfds[1].revents)) {
+            return;
+        }
+        if ((pfds[0].revents & std.posix.POLL.IN) != 0) {
+            drainWakePipe(wake_pipe[0]);
+            const next_ver = hub.current(io);
+            if (next_ver != last_ver) {
+                last_ver = next_ver;
+                var msg_buf: [64]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "event: change\ndata: {{\"v\":{d}}}\n\n", .{next_ver}) catch return;
+                writer.writeAll(msg) catch return;
+                writer.flush() catch return;
+            }
+        } else if ((pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
+            return;
         }
     }
 }
 
-fn serveConnection(
+fn pollSocket(fd: Io.net.Socket.Handle, events: i16, timeout_ms: i32, timed_out: *bool) bool {
+    var pfd = [_]std.posix.pollfd{.{
+        .fd = fd,
+        .events = events,
+        .revents = 0,
+    }};
+    const ready = std.posix.poll(&pfd, timeout_ms) catch return false;
+    if (ready == 0) {
+        timed_out.* = true;
+        return false;
+    }
+    if ((pfd[0].revents & std.posix.POLL.NVAL) != 0) return false;
+    return true;
+}
+
+const TimedStreamReader = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    timeout_ms: i32,
+    timed_out: bool = false,
+    err: ?Io.net.Stream.Reader.Error = null,
+    interface: Io.Reader,
+
+    fn init(stream: Io.net.Stream, io: Io, buffer: []u8, timeout_ms: i32) TimedStreamReader {
+        return .{
+            .io = io,
+            .stream = stream,
+            .timeout_ms = timeout_ms,
+            .interface = .{
+                .vtable = &.{
+                    .stream = streamImpl,
+                    .readVec = readVec,
+                },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn streamImpl(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const dest = limit.slice(try io_w.writableSliceGreedy(1));
+        var data: [1][]u8 = .{dest};
+        const n = try readVec(io_r, &data);
+        io_w.advance(n);
+        return n;
+    }
+
+    fn readVec(io_r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        const r: *TimedStreamReader = @alignCast(@fieldParentPtr("interface", io_r));
+        var iovecs_buffer: [8][]u8 = undefined;
+        const dest_n, const data_size = try io_r.writableVector(&iovecs_buffer, data);
+        const dest = iovecs_buffer[0..dest_n];
+        std.debug.assert(dest[0].len > 0);
+        if (!pollSocket(r.stream.socket.handle, std.posix.POLL.IN, r.timeout_ms, &r.timed_out)) {
+            return error.ReadFailed;
+        }
+        const n = r.stream.read(r.io, dest) catch |err| {
+            r.err = err;
+            return error.ReadFailed;
+        };
+        if (n == 0) return error.EndOfStream;
+        if (n > data_size) {
+            io_r.end += n - data_size;
+            return data_size;
+        }
+        return n;
+    }
+};
+
+const TimedStreamWriter = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    timeout_ms: i32,
+    timed_out: bool = false,
+    err: ?Io.net.Stream.Writer.Error = null,
+    interface: Io.Writer,
+
+    fn init(stream: Io.net.Stream, io: Io, buffer: []u8, timeout_ms: i32) TimedStreamWriter {
+        return .{
+            .io = io,
+            .stream = stream,
+            .timeout_ms = timeout_ms,
+            .interface = .{
+                .vtable = &.{
+                    .drain = drain,
+                },
+                .buffer = buffer,
+            },
+        };
+    }
+
+    fn drain(io_w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const w: *TimedStreamWriter = @alignCast(@fieldParentPtr("interface", io_w));
+        if (!pollSocket(w.stream.socket.handle, std.posix.POLL.OUT, w.timeout_ms, &w.timed_out)) {
+            return error.WriteFailed;
+        }
+        const buffered = io_w.buffered();
+        const result = w.io.operate(.{ .net_write = .{
+            .socket_handle = w.stream.socket.handle,
+            .header = buffered,
+            .data = data,
+            .splat = splat,
+            .control = &.{},
+        } }) catch |err| {
+            w.err = err;
+            return error.WriteFailed;
+        };
+        const n = result.net_write catch |err| {
+            w.err = err;
+            return error.WriteFailed;
+        };
+        return io_w.consume(n);
+    }
+};
+
+pub fn serveConnection(
     gpa: Allocator,
     io: Io,
     stream: Io.net.Stream,
@@ -755,14 +1087,15 @@ fn serveConnection(
 
     var recv_buf: [16 * 1024]u8 = undefined;
     var send_buf: [16 * 1024]u8 = undefined;
-    var stream_reader = stream.reader(io, &recv_buf);
-    var stream_writer = stream.writer(io, &send_buf);
+    var stream_reader = TimedStreamReader.init(stream, io, &recv_buf, socket_io_timeout_ms);
+    var stream_writer = TimedStreamWriter.init(stream, io, &send_buf, socket_io_timeout_ms);
     var http_server = http.Server.init(&stream_reader.interface, &stream_writer.interface);
 
     while (true) {
         var req = http_server.receiveHead() catch |err| switch (err) {
             error.HttpConnectionClosing => return,
             error.ReadFailed => {
+                if (stream_reader.timed_out) return;
                 if (stream_reader.err) |io_err| switch (io_err) {
                     error.ConnectionResetByPeer, error.SocketUnconnected, error.ConnectionTimedOut => return,
                     else => {
@@ -804,39 +1137,71 @@ fn serveConnection(
         // Handle SSE live-update stream directly without buffering the whole response.
         if (method == .GET and isEventsPath(target)) {
             if (api_token) |expected| {
-                const q_tok = getEventsQueryToken(arena, target);
                 const bearer_ok = checkBearerToken(req_headers.authorization, expected);
-                const query_ok = if (q_tok) |t| (t.len == expected.len and mem.eql(u8, t, expected)) else false;
+                const query_ok = checkQueryToken(arena, target, expected);
                 if (!bearer_ok and !query_ok) {
                     req.respond("{\"error\":\"unauthorized\"}", .{
                         .status = .unauthorized,
                         .keep_alive = false,
                         .extra_headers = &.{
                             .{ .name = "content-type", .value = "application/json; charset=utf-8" },
+                            .{ .name = "x-content-type-options", .value = "nosniff" },
+                            .{ .name = "cache-control", .value = "no-store" },
                         },
                     }) catch {};
                     return;
                 }
             }
-            // Move connection slot from normal API pool to dedicated SSE pool.
+            // Move connection slot from normal API pool to dedicated SSE pool,
+            // and use a raw stream writer without read timeout for long-lived SSE.
             _ = active_conns.fetchSub(1, .monotonic);
             released_conn = true;
-            serveSse(io, &stream_writer.interface, event_hub, active_sse);
+            var sse_writer = stream.writer(io, &send_buf);
+            serveSse(io, stream.socket.handle, &sse_writer.interface, event_hub, active_sse);
             return;
         }
 
         // Read/drain request body whenever present so keep-alive connections never lose framing.
         var req_body: []const u8 = "";
         if (method == .POST or has_body) {
+            if (req.head.content_length) |cl| {
+                if (cl > max_request_body) {
+                    req.respond("{\"error\":\"request body too large\"}", .{
+                        .status = .payload_too_large,
+                        .keep_alive = false,
+                        .extra_headers = &.{
+                            .{ .name = "content-type", .value = "application/json; charset=utf-8" },
+                            .{ .name = "x-content-type-options", .value = "nosniff" },
+                            .{ .name = "cache-control", .value = "no-store" },
+                        },
+                    }) catch {};
+                    return;
+                }
+            }
             var body_buf: [4096]u8 = undefined;
             if (req.readerExpectContinue(&body_buf)) |body_reader| {
                 req_body = body_reader.allocRemaining(arena, .limited(max_request_body)) catch |err| {
+                    if (stream_reader.timed_out) return;
+                    if (err == error.StreamTooLong) {
+                        req.respond("{\"error\":\"request body too large\"}", .{
+                            .status = .payload_too_large,
+                            .keep_alive = false,
+                            .extra_headers = &.{
+                                .{ .name = "content-type", .value = "application/json; charset=utf-8" },
+                                .{ .name = "x-content-type-options", .value = "nosniff" },
+                                .{ .name = "cache-control", .value = "no-store" },
+                            },
+                        }) catch {};
+                        return;
+                    }
                     std.log.warn("failed to read request body: {s}", .{@errorName(err)});
                     req.respond("{\"error\":\"invalid request body\"}", .{
                         .status = .bad_request,
                         .keep_alive = false,
                         .extra_headers = &.{
                             .{ .name = "content-type", .value = "application/json; charset=utf-8" },
+                            .{ .name = "x-content-type-options", .value = "nosniff" },
+                            .{ .name = "cache-control", .value = "no-store" },
                         },
                     }) catch {};
                     return;
@@ -868,11 +1233,18 @@ fn serveConnection(
             .keep_alive = keep_alive,
             .extra_headers = &.{
                 .{ .name = "content-type", .value = resp.content_type },
+                .{ .name = "x-content-type-options", .value = "nosniff" },
+                .{ .name = "cache-control", .value = "no-store" },
             },
         }) catch return;
 
         if (!keep_alive) return;
     }
+}
+
+fn checkQueryToken(arena: Allocator, target: []const u8, expected: []const u8) bool {
+    const q_tok = getEventsQueryToken(arena, target) orelse return false;
+    return q_tok.len == expected.len and mem.eql(u8, q_tok, expected);
 }
 
 fn isEventsPath(target: []const u8) bool {
@@ -895,9 +1267,12 @@ fn checkSameOrigin(origin_opt: ?[]const u8, host_opt: ?[]const u8) bool {
     const origin = origin_opt orelse return true; // Non-browser CLI clients omit Origin.
     const host = host_opt orelse return false;
     const scheme_sep = mem.find(u8, origin, "://") orelse return false;
+    if (scheme_sep == 0) return false;
     const rest = origin[scheme_sep + 3 ..];
-    const path_start = mem.findScalar(u8, rest, '/') orelse rest.len;
-    const origin_host = rest[0..path_start];
+    const authority_end = mem.findAny(u8, rest, "/?#") orelse rest.len;
+    const origin_host = rest[0..authority_end];
+    if (origin_host.len == 0) return false;
+    if (mem.findScalar(u8, origin_host, '@') != null) return false;
     return ascii.eqlIgnoreCase(origin_host, host);
 }
 
@@ -1199,6 +1574,18 @@ test "dispatch handles UI, read, search, flags, move, delete, queue, and CSRF" {
     try std.testing.expectEqual(http.Status.ok, index.status);
     try std.testing.expectEqualStrings("text/html; charset=utf-8", index.content_type);
 
+    const styles = try dispatch(arena, .GET, "/assets/styles.css", "", .{}, "secret", b);
+    try std.testing.expectEqual(http.Status.ok, styles.status);
+    try std.testing.expectEqualStrings("text/css; charset=utf-8", styles.content_type);
+
+    const mobile = try dispatch(arena, .GET, "/assets/mobile.css", "", .{}, "secret", b);
+    try std.testing.expectEqual(http.Status.ok, mobile.status);
+    try std.testing.expectEqualStrings("text/css; charset=utf-8", mobile.content_type);
+
+    const app_js = try dispatch(arena, .GET, "/assets/app.js", "", .{}, "secret", b);
+    try std.testing.expectEqual(http.Status.ok, app_js.status);
+    try std.testing.expectEqualStrings("application/javascript; charset=utf-8", app_js.content_type);
+
     const unauth = try dispatch(arena, .GET, "/accounts", "", .{}, "secret", b);
     try std.testing.expectEqual(http.Status.unauthorized, unauth.status);
 
@@ -1261,4 +1648,317 @@ test "dispatch handles UI, read, search, flags, move, delete, queue, and CSRF" {
     const draft_resp = try dispatch(arena, .POST, "/accounts/gmail/drafts", "{\"subject\":\"WIP\",\"body\":\"hello\"}", auth, "secret", b);
     try std.testing.expectEqual(http.Status.ok, draft_resp.status);
     try std.testing.expect(mem.find(u8, draft_resp.body, "\"draft\":true") != null);
+}
+
+test "isLoopbackHost and normalizeListenHost validate loopback addresses strictly" {
+    try std.testing.expect(isLoopbackHost("localhost"));
+    try std.testing.expect(isLoopbackHost("LOCALHOST"));
+    try std.testing.expect(isLoopbackHost("127.0.0.1"));
+    try std.testing.expect(isLoopbackHost("127.0.0.2"));
+    try std.testing.expect(isLoopbackHost("127.255.255.254"));
+    try std.testing.expect(isLoopbackHost("::1"));
+    try std.testing.expect(isLoopbackHost("[::1]"));
+    try std.testing.expect(isLoopbackHost("[0:0:0:0:0:0:0:1]"));
+
+    try std.testing.expect(!isLoopbackHost(""));
+    try std.testing.expect(!isLoopbackHost("127.evil.com"));
+    try std.testing.expect(!isLoopbackHost("127.0.0"));
+    try std.testing.expect(!isLoopbackHost("127.0.0.256"));
+    try std.testing.expect(!isLoopbackHost("[::1"));
+    try std.testing.expect(!isLoopbackHost("::1]"));
+    try std.testing.expect(!isLoopbackHost("[::2]"));
+    try std.testing.expect(!isLoopbackHost("0.0.0.0"));
+    try std.testing.expect(!isLoopbackHost("192.168.1.1"));
+
+    try std.testing.expectEqualStrings("127.0.0.1", normalizeListenHost("localhost"));
+    try std.testing.expectEqualStrings("127.0.0.1", normalizeListenHost("LOCALHOST"));
+    try std.testing.expectEqualStrings("::1", normalizeListenHost("[::1]"));
+    try std.testing.expectEqualStrings("127.0.0.1", normalizeListenHost("127.0.0.1"));
+}
+
+test "dispatch handles HEAD and GET /events with Bearer or query token" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var mock: MockBackend = .{};
+    const b = mock.backend();
+
+    const unauth = try dispatch(arena, .HEAD, "/events", "", .{}, "secret", b);
+    try std.testing.expectEqual(http.Status.unauthorized, unauth.status);
+
+    const head_bearer = try dispatch(arena, .HEAD, "/events", "", .{ .authorization = "Bearer secret" }, "secret", b);
+    try std.testing.expectEqual(http.Status.ok, head_bearer.status);
+    try std.testing.expectEqualStrings("text/event-stream; charset=utf-8", head_bearer.content_type);
+    try std.testing.expectEqualStrings("", head_bearer.body);
+
+    const head_query = try dispatch(arena, .HEAD, "/events?token=secret", "", .{}, "secret", b);
+    try std.testing.expectEqual(http.Status.ok, head_query.status);
+    try std.testing.expectEqualStrings("text/event-stream; charset=utf-8", head_query.content_type);
+
+    const get_direct = try dispatch(arena, .GET, "/events?token=secret", "", .{}, "secret", b);
+    try std.testing.expectEqual(http.Status.ok, get_direct.status);
+    try std.testing.expectEqualStrings("", get_direct.body);
+
+    const no_token = try dispatch(arena, .HEAD, "/events", "", .{}, null, b);
+    try std.testing.expectEqual(http.Status.ok, no_token.status);
+}
+
+test "checkSameOrigin rejects userinfo, query/fragment bypasses, and empty scheme" {
+    try std.testing.expect(checkSameOrigin("http://127.0.0.1:3579", "127.0.0.1:3579"));
+    try std.testing.expect(checkSameOrigin("http://127.0.0.1:3579/path", "127.0.0.1:3579"));
+    try std.testing.expect(checkSameOrigin("http://127.0.0.1:3579?q=1", "127.0.0.1:3579"));
+    try std.testing.expect(checkSameOrigin("http://127.0.0.1:3579#frag", "127.0.0.1:3579"));
+
+    try std.testing.expect(!checkSameOrigin("http://evil@127.0.0.1:3579", "127.0.0.1:3579"));
+    try std.testing.expect(!checkSameOrigin("http://127.0.0.1:3579@evil.com", "127.0.0.1:3579"));
+    try std.testing.expect(!checkSameOrigin("http://evil.com?127.0.0.1:3579", "127.0.0.1:3579"));
+    try std.testing.expect(!checkSameOrigin("http://evil.com#127.0.0.1:3579", "127.0.0.1:3579"));
+    try std.testing.expect(!checkSameOrigin("://127.0.0.1:3579", "127.0.0.1:3579"));
+    try std.testing.expect(!checkSameOrigin("null", "127.0.0.1:3579"));
+}
+
+test "backendErrorResponse maps SQL, object hash, and send config errors accurately" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqual(http.Status.bad_request, (try backendErrorResponse(arena, neverest.StoreError.InvalidSqlInput)).status);
+    try std.testing.expectEqual(http.Status.bad_request, (try backendErrorResponse(arena, neverest.StoreError.InvalidObjectHash)).status);
+    const send_cfg = try backendErrorResponse(arena, neverest.StoreError.SendConfigMissing);
+    try std.testing.expectEqual(http.Status.unprocessable_entity, send_cfg.status);
+    try std.testing.expect(mem.find(u8, send_cfg.body, "config.toml") != null);
+    try std.testing.expectEqual(http.Status.not_found, (try backendErrorResponse(arena, neverest.StoreError.BodyNotHydrated)).status);
+    try std.testing.expectEqual(http.Status.bad_gateway, (try backendErrorResponse(arena, neverest.StoreError.SqliteFailed)).status);
+}
+
+test "TimedStreamReader times out stalled sockets cleanly without panicking" {
+    const io = std.testing.io;
+    const listen_addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    var client_stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client_stream.close(io);
+    var server_stream = try listener.accept(io);
+    defer server_stream.close(io);
+
+    var buf: [256]u8 = undefined;
+    var reader = TimedStreamReader.init(server_stream, io, &buf, 50);
+    try std.testing.expectError(error.ReadFailed, reader.interface.peek(1));
+    try std.testing.expect(reader.timed_out);
+}
+
+test "serveConnection handles HEAD /events, security headers, >64KiB body, and 413 payload too large" {
+    const io = std.testing.io;
+    const listen_addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    var mock: MockBackend = .{};
+    var active_conns: std.atomic.Value(usize) = .init(0);
+    var active_sse: std.atomic.Value(usize) = .init(0);
+    var event_hub: watcher.EventHub = .{};
+
+    // Case 1: HEAD /events returns 200 OK with empty body and X-Content-Type-Options: nosniff
+    {
+        var client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        const server_stream = try listener.accept(io);
+        _ = active_conns.fetchAdd(1, .monotonic);
+        const th = try std.Thread.spawn(.{}, serveConnection, .{
+            std.testing.allocator, io, server_stream, "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
+        });
+
+        var wbuf: [512]u8 = undefined;
+        var cw = client.writer(io, &wbuf);
+        try cw.interface.writeAll("HEAD /events?token=secret HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        try cw.interface.flush();
+
+        var rbuf: [4096]u8 = undefined;
+        var cr = client.reader(io, &rbuf);
+        const resp_bytes = try cr.interface.allocRemaining(std.testing.allocator, .limited(16 * 1024));
+        defer std.testing.allocator.free(resp_bytes);
+        client.close(io);
+        th.join();
+
+        try std.testing.expect(mem.startsWith(u8, resp_bytes, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(mem.find(u8, resp_bytes, "content-type: text/event-stream; charset=utf-8\r\n") != null);
+        try std.testing.expect(mem.find(u8, resp_bytes, "x-content-type-options: nosniff\r\n") != null);
+        try std.testing.expect(mem.endsWith(u8, resp_bytes, "\r\n\r\n"));
+    }
+
+    // Case 2: JSON response includes Cache-Control: no-store and accepts >64 KiB body
+    {
+        var client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        const server_stream = try listener.accept(io);
+        _ = active_conns.fetchAdd(1, .monotonic);
+        const th = try std.Thread.spawn(.{}, serveConnection, .{
+            std.testing.allocator, io, server_stream, "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
+        });
+
+        const filler = try std.testing.allocator.alloc(u8, 70 * 1024);
+        defer std.testing.allocator.free(filler);
+        @memset(filler, 'a');
+        const body = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"to\":\"bob@example.com\",\"subject\":\"Big\",\"body\":\"{s}\"}}",
+            .{filler},
+        );
+        defer std.testing.allocator.free(body);
+
+        var wbuf: [4096]u8 = undefined;
+        var cw = client.writer(io, &wbuf);
+        try cw.interface.print(
+            "POST /accounts/gmail/send HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{body.len},
+        );
+        try cw.interface.writeAll(body);
+        try cw.interface.flush();
+
+        var rbuf: [4096]u8 = undefined;
+        var cr = client.reader(io, &rbuf);
+        const resp_bytes = try cr.interface.allocRemaining(std.testing.allocator, .limited(16 * 1024));
+        defer std.testing.allocator.free(resp_bytes);
+        client.close(io);
+        th.join();
+
+        try std.testing.expect(mem.startsWith(u8, resp_bytes, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(mem.find(u8, resp_bytes, "x-content-type-options: nosniff\r\n") != null);
+        try std.testing.expect(mem.find(u8, resp_bytes, "cache-control: no-store\r\n") != null);
+        try std.testing.expect(mem.find(u8, resp_bytes, "\"queued\":true") != null);
+    }
+
+    // Case 3: >1 MiB body returns 413 Payload Too Large
+    {
+        var client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        const server_stream = try listener.accept(io);
+        _ = active_conns.fetchAdd(1, .monotonic);
+        const th = try std.Thread.spawn(.{}, serveConnection, .{
+            std.testing.allocator, io, server_stream, "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
+        });
+
+        var wbuf: [512]u8 = undefined;
+        var cw = client.writer(io, &wbuf);
+        try cw.interface.print(
+            "POST /accounts/gmail/send HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{max_request_body + 1},
+        );
+        try cw.interface.flush();
+
+        var rbuf: [4096]u8 = undefined;
+        var cr = client.reader(io, &rbuf);
+        const resp_bytes = try cr.interface.allocRemaining(std.testing.allocator, .limited(16 * 1024));
+        defer std.testing.allocator.free(resp_bytes);
+        client.close(io);
+        th.join();
+
+        try std.testing.expect(mem.startsWith(u8, resp_bytes, "HTTP/1.1 413 Payload Too Large\r\n"));
+    }
+
+    // Case 4: chunked >1 MiB body returns 413 Payload Too Large via StreamTooLong
+    {
+        var client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        const server_stream = try listener.accept(io);
+        _ = active_conns.fetchAdd(1, .monotonic);
+        const th = try std.Thread.spawn(.{}, serveConnection, .{
+            std.testing.allocator, io, server_stream, "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
+        });
+
+        var wbuf: [4096]u8 = undefined;
+        var cw = client.writer(io, &wbuf);
+        try cw.interface.writeAll(
+            "POST /accounts/gmail/send HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        );
+        const chunk_payload = try std.testing.allocator.alloc(u8, 64 * 1024);
+        defer std.testing.allocator.free(chunk_payload);
+        @memset(chunk_payload, 'x');
+        var sent: usize = 0;
+        while (sent < max_request_body) : (sent += chunk_payload.len) {
+            try cw.interface.print("{x}\r\n", .{chunk_payload.len});
+            try cw.interface.writeAll(chunk_payload);
+            try cw.interface.writeAll("\r\n");
+        }
+        try cw.interface.writeAll("1\r\nx\r\n0\r\n\r\n");
+        try cw.interface.flush();
+
+        var rbuf: [4096]u8 = undefined;
+        var cr = client.reader(io, &rbuf);
+        // Read response status + headers + body; server may close with unread tail causing RST after 413.
+        var resp_buf: [4096]u8 = undefined;
+        var resp_len: usize = 0;
+        while (resp_len < resp_buf.len) {
+            var iov = [_][]u8{resp_buf[resp_len..]};
+            const n = cr.interface.readVec(&iov) catch break;
+            if (n == 0) break;
+            resp_len += n;
+            if (mem.find(u8, resp_buf[0..resp_len], "\"request body too large\"") != null) break;
+        }
+        const resp_bytes = resp_buf[0..resp_len];
+        client.close(io);
+        th.join();
+
+        try std.testing.expect(mem.startsWith(u8, resp_bytes, "HTTP/1.1 413 Payload Too Large\r\n"));
+        try std.testing.expect(mem.find(u8, resp_bytes, "\"request body too large\"") != null);
+    }
+}
+
+test "serveConnection releases SSE slot promptly when client disconnects" {
+    const io = std.testing.io;
+    const listen_addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    var mock: MockBackend = .{};
+    var active_conns: std.atomic.Value(usize) = .init(0);
+    var active_sse: std.atomic.Value(usize) = .init(0);
+    var event_hub: watcher.EventHub = .{};
+
+    var client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    const server_stream = try listener.accept(io);
+    _ = active_conns.fetchAdd(1, .monotonic);
+    const th = try std.Thread.spawn(.{}, serveConnection, .{
+        std.testing.allocator, io, server_stream, "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
+    });
+
+    var wbuf: [512]u8 = undefined;
+    var cw = client.writer(io, &wbuf);
+    try cw.interface.writeAll("GET /events?token=secret HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    try cw.interface.flush();
+
+    var rbuf: [1024]u8 = undefined;
+    var cr = client.reader(io, &rbuf);
+    var got: [1024]u8 = undefined;
+    var got_len: usize = 0;
+    while (got_len < got.len) {
+        var iov = [_][]u8{got[got_len..]};
+        const n = try cr.interface.readVec(&iov);
+        if (n == 0) break;
+        got_len += n;
+        if (mem.find(u8, got[0..got_len], ": connected\n\n") != null) break;
+    }
+    try std.testing.expect(mem.find(u8, got[0..got_len], "HTTP/1.1 200 OK\r\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), active_sse.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), active_conns.load(.monotonic));
+
+    // Live change notification wakes the pipe immediately.
+    event_hub.notify(io);
+    var ev_buf: [256]u8 = undefined;
+    var ev_len: usize = 0;
+    while (ev_len < ev_buf.len) {
+        var iov = [_][]u8{ev_buf[ev_len..]};
+        const n = try cr.interface.readVec(&iov);
+        if (n == 0) break;
+        ev_len += n;
+        if (mem.find(u8, ev_buf[0..ev_len], "event: change\ndata: {\"v\":2}\n\n") != null) break;
+    }
+    try std.testing.expect(mem.find(u8, ev_buf[0..ev_len], "event: change\ndata: {\"v\":2}\n\n") != null);
+
+    // Closing the client must wake poll() immediately via kernel FIN/HUP (not polling or 25s heartbeat).
+    const t0 = Io.Timestamp.now(io, .awake);
+    client.close(io);
+    th.join();
+    const elapsed_ms = t0.untilNow(io, .awake).toMilliseconds();
+
+    try std.testing.expectEqual(@as(usize, 0), active_sse.load(.monotonic));
+    try std.testing.expect(elapsed_ms < 500);
 }
