@@ -1299,11 +1299,12 @@
   }
 
   function hasQueuedAction(m) {
-    if (m.account !== state.account) return false;
     const actions = (state.queue && state.queue.actions) || [];
     const targetId = String(m.id);
     return actions.some((r) => {
       if (!r || r.itemId == null || String(r.itemId) !== targetId) return false;
+      const rowAcc = r._account || state.account;
+      if (rowAcc !== m.account) return false;
       if (!r.collection) return true;
       return r.collection === m.mailbox || shortMailbox(r.collection) === m.mailbox;
     });
@@ -1535,11 +1536,34 @@
   }
 
   async function loadQueue() {
-    if (!state.account) return;
+    const targetAccounts = state.unifiedInbox
+      ? state.accounts.map((a) => a.name)
+      : (state.account ? [state.account] : []);
+    if (targetAccounts.length === 0) return;
     try {
-      const data = await api(`/accounts/${encodeURIComponent(state.account)}/queue`);
-      state.queue = data || { actions: [], parked: [], errors: [], refused: [] };
-      const count = (state.queue.actions || []).length + (state.queue.parked || []).length;
+      const results = await Promise.all(
+        targetAccounts.map(async (acc) => {
+          const data = await api(`/accounts/${encodeURIComponent(acc)}/queue`);
+          const tag = (rows) => (rows || []).map((r) => ({ ...r, _account: acc }));
+          return {
+            actions: tag(data && data.actions),
+            parked: tag(data && data.parked),
+            unpushed: tag(data && data.unpushed),
+            errors: tag(data && data.errors),
+            refused: tag(data && data.refused),
+          };
+        })
+      );
+      const merged = { actions: [], parked: [], unpushed: [], errors: [], refused: [] };
+      for (const q of results) {
+        merged.actions.push(...q.actions);
+        merged.parked.push(...q.parked);
+        merged.unpushed.push(...q.unpushed);
+        merged.errors.push(...q.errors);
+        merged.refused.push(...q.refused);
+      }
+      state.queue = merged;
+      const count = merged.actions.length + merged.parked.length + merged.unpushed.length;
       $("queueCount").textContent = String(count);
       if (state.emails.length > 0) renderEmailList();
       if (!$("queueModal").hidden) renderQueueModal();
@@ -1595,10 +1619,12 @@
 
   async function viewQueueEmail(row, metaInfo) {
     const handle = String(row.handle ?? row.row);
+    const acc = row._account || state.account;
     try {
       setStatus("Loading queued email...");
-      const data = await api(`/accounts/${encodeURIComponent(state.account)}/queue/${encodeURIComponent(handle)}`);
+      const data = await api(`/accounts/${encodeURIComponent(acc)}/queue/${encodeURIComponent(handle)}`);
       state.queuePreview = {
+        account: acc,
         handle,
         row,
         metaInfo,
@@ -1614,9 +1640,9 @@
   function renderQueueModal() {
     const body = $("queueBody");
     if (state.queuePreview) {
-      const { handle, row, email: m } = state.queuePreview;
+      const { account: previewAcc, handle, row, email: m } = state.queuePreview;
       const lbl = formatQueueLabel(row, row.kind || "Queued");
-      $("queueModalTitle").textContent = `Queued ${lbl.badge} #${m.row} (${state.account})`;
+      $("queueModalTitle").textContent = `Queued ${lbl.badge} #${m.row} (${formatAccountName(previewAcc)})`;
       body.innerHTML = "";
 
       const bar = document.createElement("div");
@@ -1655,7 +1681,7 @@
       cancelBtn.textContent = m.kind === "submit" ? "Cancel Send" : "Cancel";
       cancelBtn.onclick = async () => {
         state.queuePreview = null;
-        await cancelQueueRow(handle);
+        await cancelQueueRow(handle, previewAcc);
       };
       actionsWrap.appendChild(cancelBtn);
       bar.appendChild(actionsWrap);
@@ -1704,12 +1730,15 @@
       return;
     }
 
-    $("queueModalTitle").textContent = `Pending Queue (${state.account})`;
+    $("queueModalTitle").textContent = state.unifiedInbox
+      ? "Pending Queue (All Accounts)"
+      : `Pending Queue (${formatAccountName(state.account)})`;
     const actions = state.queue.actions || [];
     const parked = state.queue.parked || [];
+    const unpushed = state.queue.unpushed || [];
     const refused = state.queue.refused || [];
 
-    if (actions.length === 0 && parked.length === 0 && refused.length === 0) {
+    if (actions.length === 0 && parked.length === 0 && unpushed.length === 0 && refused.length === 0) {
       body.innerHTML = `<div class="empty">No pending local changes</div>`;
       return;
     }
@@ -1727,7 +1756,9 @@
         div.className = "queue-row";
         const lbl = formatQueueLabel(r, title);
         const canPreview = Boolean(r.has_body);
+        const rowAcc = r._account || state.account;
         const meta = [
+          state.unifiedInbox ? formatAccountName(rowAcc) : "",
           formatMailboxName(shortMailbox(r.collection)),
           r.itemId != null ? `#${r.itemId}` : "",
           formatQueueTime(r.queuedAt || r.refusedAt),
@@ -1760,7 +1791,7 @@
             const btn = document.createElement("button");
             btn.className = "danger-btn";
             btn.textContent = "Cancel";
-            btn.onclick = () => cancelQueueRow(String(r.handle ?? r.row));
+            btn.onclick = () => cancelQueueRow(String(r.handle ?? r.row), rowAcc);
             btnWrap.appendChild(btn);
           }
           div.appendChild(btnWrap);
@@ -1770,6 +1801,7 @@
     };
 
     addSection("Queued Actions", actions, true);
+    addSection("Pending Push to Remote", unpushed, false);
     addSection("Parked", parked, true);
     addSection("Refused", refused, false);
   }
@@ -1789,9 +1821,10 @@
     );
   }
 
-  async function cancelQueueRow(row) {
+  async function cancelQueueRow(row, accountName) {
+    const acc = accountName || state.account;
     try {
-      await api(`/accounts/${encodeURIComponent(state.account)}/queue/${encodeURIComponent(row)}`, { method: "DELETE" });
+      await api(`/accounts/${encodeURIComponent(acc)}/queue/${encodeURIComponent(row)}`, { method: "DELETE" });
       setStatus("Cancelled queued action", "ok");
       await loadAccounts();
       await loadMailboxes();
@@ -2056,9 +2089,11 @@
     syncBtn.disabled = true;
     applyBtn.disabled = true;
     syncNowBtn.disabled = true;
-    setStatus(queueOnly ? `Applying local queue (${state.account})...` : `Syncing ${state.account || "all"}...`);
+    const syncAll = state.unifiedInbox && !queueOnly;
+    const syncLabel = syncAll ? "all accounts" : (state.account || "all");
+    setStatus(queueOnly ? `Applying local queue (${syncLabel})...` : `Syncing ${syncLabel}...`);
     try {
-      const base = state.account ? `/accounts/${encodeURIComponent(state.account)}/sync` : "/sync";
+      const base = (!syncAll && state.account) ? `/accounts/${encodeURIComponent(state.account)}/sync` : "/sync";
       const url = queueOnly ? `${base}?queue_only=1` : base;
       await api(url, { method: "POST" });
       await loadAccounts();
@@ -2159,6 +2194,7 @@
     renderMailboxes();
     renderReader();
     await loadEmails();
+    await loadQueue();
   }
 
   function cancelAutoRead() {
@@ -2216,6 +2252,7 @@
     renderMailboxes();
     renderReader();
     await loadEmails();
+    await loadQueue();
   }
 
   async function selectEmail(id, accountName, mailboxName) {

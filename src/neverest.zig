@@ -242,6 +242,18 @@ const not_pending_removal_sql =
     \\)
 ;
 
+/// SQL predicate hiding Neverest `\x01dup:` shadow rows created when moving an item
+/// into a collection (e.g. Gmail `[Gmail]/All Mail`) that already holds the same message.
+const not_dup_shadow_sql =
+    \\NOT EXISTS (
+    \\  SELECT 1 FROM bindings bd
+    \\  WHERE bd.item = i.id
+    \\    AND bd.handle LIKE char(1) || 'dup:%'
+    \\)
+;
+
+const visible_item_sql = not_pending_removal_sql ++ " AND " ++ not_dup_shadow_sql;
+
 pub const Store = struct {
     io: Io,
     store_root: []const u8,
@@ -263,7 +275,7 @@ pub const Store = struct {
     fn queryJson(self: Store, arena: Allocator, sql: []const u8) ![]u8 {
         const db = try self.dbPath(arena);
         const res = try std.process.run(arena, self.io, .{
-            .argv = &.{ self.sqlite_bin, "-readonly", "-cmd", ".timeout 5000", "-json", db, sql },
+            .argv = &.{ self.sqlite_bin, "-cmd", ".timeout 5000", "-cmd", "PRAGMA query_only = ON;", "-json", db, sql },
             .stdout_limit = .limited(max_sqlite_output),
             .stderr_limit = .limited(1024 * 1024),
             .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } },
@@ -364,10 +376,10 @@ pub const Store = struct {
             \\SELECT c.account AS account,
             \\       count(DISTINCT c.id) AS mailboxes,
             \\       coalesce(sum((SELECT count(*) FROM items i WHERE i.collection = c.id AND i.deleted = 0 AND 
-        ++ not_pending_removal_sql ++
+        ++ visible_item_sql ++
             \\)), 0) AS total,
             \\       coalesce(sum((SELECT count(*) FROM items i WHERE i.collection = c.id AND i.deleted = 0 AND (i.marks & 1) = 0 AND 
-        ++ not_pending_removal_sql ++
+        ++ visible_item_sql ++
             \\)), 0) AS unread
             \\FROM collections c
             \\WHERE c.kind = 'message/rfc822' AND c.account IS NOT NULL
@@ -438,7 +450,7 @@ pub const Store = struct {
             \\WHERE c.kind = 'message/rfc822' AND c.account = {s}
             \\ORDER BY c.name;
             ,
-            .{ not_pending_removal_sql, not_pending_removal_sql, q_acc },
+            .{ visible_item_sql, visible_item_sql, q_acc },
         );
         const json = try self.queryJson(arena, sql);
         const rows = try std.json.parseFromSliceLeaky([]RawMailboxRow, arena, json, .{
@@ -510,7 +522,7 @@ pub const Store = struct {
 
         var where: std.ArrayList(u8) = .empty;
         try where.appendSlice(arena, "c.kind = 'message/rfc822' AND i.deleted = 0 AND ");
-        try where.appendSlice(arena, not_pending_removal_sql);
+        try where.appendSlice(arena, visible_item_sql);
 
         if (scope == .inboxes) {
             try where.appendSlice(arena, " AND upper(c.name) = 'INBOX'");
@@ -1047,6 +1059,83 @@ pub const Store = struct {
         }
     }
 
+    const UnpushedRow = struct {
+        collection: []const u8 = "",
+        seq: u64 = 0,
+        loc_del: i64 = 0,
+        rem_pres: i64 = 0,
+        loc_marks: u8 = 0,
+        rem_marks: u8 = 0,
+        loc_kw: []const u8 = "",
+        rem_kw: []const u8 = "",
+        subject: []const u8 = "",
+    };
+
+    fn loadUnpushedArray(self: Store, arena: Allocator, q_acc: []const u8) !std.json.Array {
+        var arr = std.json.Array.init(arena);
+        const sql = try std.fmt.allocPrint(
+            arena,
+            \\SELECT i.collection AS collection,
+            \\       i.seq AS seq,
+            \\       i.deleted AS loc_del,
+            \\       coalesce(b.base_present, 0) AS rem_pres,
+            \\       i.marks AS loc_marks,
+            \\       coalesce(b.base_marks, 0) AS rem_marks,
+            \\       i.keywords AS loc_kw,
+            \\       coalesce(b.base_keywords, '') AS rem_kw,
+            \\       coalesce(s.title, '') AS subject
+            \\FROM items i
+            \\JOIN collections c ON c.id = i.collection
+            \\LEFT JOIN bindings b ON b.item = i.id
+            \\LEFT JOIN summary s ON s.item = i.id
+            \\WHERE c.kind = 'message/rfc822'
+            \\  AND c.account = {s}
+            \\  AND 
+        ++ not_dup_shadow_sql ++
+            \\
+            \\  AND (
+            \\    (i.deleted = 1 AND coalesce(b.base_present, 0) = 1 AND i.retained_by IS NULL)
+            \\    OR (i.deleted = 0 AND (b.item IS NULL OR coalesce(b.base_present, 0) = 0))
+            \\    OR (i.deleted = 0 AND coalesce(b.base_present, 0) = 1 AND coalesce(b.base_flags_known, 0) = 1 AND (i.marks != coalesce(b.base_marks, 0) OR i.keywords != coalesce(b.base_keywords, '')))
+            \\  )
+            \\ORDER BY i.changed DESC, i.seq DESC
+            \\LIMIT 200;
+            ,
+            .{q_acc},
+        );
+        const json = self.queryJson(arena, sql) catch return arr;
+        const rows = std.json.parseFromSliceLeaky([]UnpushedRow, arena, json, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        }) catch return arr;
+
+        for (rows) |r| {
+            const mb_name = shortCollectionName(r.collection);
+            var kind: []const u8 = "set-flags";
+            var detail: []const u8 = "";
+            if (r.loc_del != 0 and r.rem_pres != 0) {
+                kind = "remove";
+                detail = try std.fmt.allocPrint(arena, "Delete from {s} (pending push)", .{mb_name});
+            } else if (r.loc_del == 0 and r.rem_pres == 0) {
+                kind = "add";
+                detail = try std.fmt.allocPrint(arena, "Add to {s} (pending push)", .{mb_name});
+            } else {
+                const base_flags = try decodeFlags(arena, r.rem_marks, r.rem_kw);
+                const local_flags = try decodeFlags(arena, r.loc_marks, r.loc_kw);
+                detail = try formatFlagDiff(arena, base_flags, local_flags);
+            }
+            var obj: std.json.ObjectMap = .empty;
+            try obj.put(arena, "kind", .{ .string = kind });
+            try obj.put(arena, "collection", .{ .string = r.collection });
+            try obj.put(arena, "itemId", .{ .integer = @intCast(r.seq) });
+            try obj.put(arena, "subject", .{ .string = r.subject });
+            try obj.put(arena, "detail", .{ .string = detail });
+            try obj.put(arena, "applied", .{ .bool = true });
+            try arr.append(.{ .object = obj });
+        }
+        return arr;
+    }
+
     pub fn listQueue(self: Store, arena: Allocator, account_name: ?[]const u8) ![]u8 {
         const account = try self.resolveAccount(arena, account_name);
         const raw = try self.runHimalaya(arena, account, &.{ "pimdir", "queue", "list" });
@@ -1089,6 +1178,8 @@ pub const Store = struct {
         if (root == .object) {
             if (root.object.getPtr("actions")) |v| if (v.* == .array) try enrichQueueRows(arena, &v.array, details);
             if (root.object.getPtr("parked")) |v| if (v.* == .array) try enrichQueueRows(arena, &v.array, details);
+            const unpushed = try self.loadUnpushedArray(arena, q_acc);
+            try root.object.put(arena, "unpushed", .{ .array = unpushed });
         }
         return std.json.Stringify.valueAlloc(arena, root, .{});
     }

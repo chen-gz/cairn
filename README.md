@@ -2,7 +2,7 @@
 
 Zig HTTP REST API, MIME parser, and embedded single-page Web UI built on top of a local **Neverest** `pimdir` store (`~/.local/state/neverest`).
 
-- **Reads** query `pimdir.db` via `sqlite3 -readonly -json` (with `.timeout 5000`) and parse raw RFC 5322 email blobs directly from `objects/` using `src/mime.zig`.
+- **Reads** query `pimdir.db` via `sqlite3 -json` (with `.timeout 5000` and `PRAGMA query_only = ON`) and parse raw RFC 5322 email blobs directly from `objects/` using `src/mime.zig`.
 - **Writes** are never applied to `pimdir.db` directly; they are staged into Neverest's `queue` table via `himalaya --json` and pushed/applied by `neverest --json sync` (with credentials managed in macOS Keychain).
 - **Pending flags** from `queue` (`action = 'set-flags'`) are replayed in `id ASC` order so `/accounts`, `/mailboxes`, `/emails`, and `/emails/{id}` stay consistent across page reloads before Sync.
 
