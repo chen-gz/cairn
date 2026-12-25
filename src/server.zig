@@ -27,7 +27,7 @@ pub fn isLoopbackHost(host: []const u8) bool {
 
 pub const ServerConfig = struct {
     listen_host: []const u8 = "127.0.0.1",
-    listen_port: u16 = 8081,
+    listen_port: u16 = 3579,
     store_root: []const u8,
     home_dir: []const u8 = "",
     default_account: ?[]const u8 = null,
@@ -653,7 +653,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
     defer listener.deinit(io);
 
     std.log.info(
-        "cairn HTTP API listening on http://{s}:{d} (neverest store: {s})",
+        "Cairn HTTP API listening on http://{s}:{d} (neverest store: {s})",
         .{ cfg.listen_host, cfg.listen_port, cfg.store_root },
     );
 
@@ -1102,14 +1102,14 @@ test "dispatch handles UI, read, search, flags, move, delete, queue, and CSRF" {
     const csrf = try dispatch(arena, .POST, "/accounts/icloud/sync", "", .{
         .authorization = "Bearer secret",
         .origin = "https://evil.example",
-        .host = "127.0.0.1:8081",
+        .host = "127.0.0.1:3579",
     }, "secret", b);
     try std.testing.expectEqual(http.Status.forbidden, csrf.status);
 
     const same_origin = try dispatch(arena, .POST, "/accounts/icloud/sync?queue_only=1", "", .{
         .authorization = "Bearer secret",
-        .origin = "http://127.0.0.1:8081",
-        .host = "127.0.0.1:8081",
+        .origin = "http://127.0.0.1:3579",
+        .host = "127.0.0.1:3579",
     }, "secret", b);
     try std.testing.expectEqual(http.Status.ok, same_origin.status);
     try std.testing.expectEqualStrings("{\"synced\":\"icloud\",\"queue_only\":true}", same_origin.body);

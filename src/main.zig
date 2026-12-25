@@ -3,7 +3,7 @@ const Io = std.Io;
 const cairn = @import("cairn");
 
 const usage =
-    \\cairn - Zig HTTP REST API & Web UI over Neverest pimdir store
+    \\Cairn - Zig HTTP REST API & Web UI over Neverest pimdir store
     \\
     \\Usage:
     \\  cairn [options]
@@ -11,7 +11,7 @@ const usage =
     \\Options:
     \\  --store <path>            Neverest pimdir store root (env: NEVEREST_STORE, default: ~/.local/state/neverest)
     \\  --host <addr>             HTTP listen address (env: HTTP_HOST, default: 127.0.0.1)
-    \\  --port <port>             HTTP listen port (env: HTTP_PORT, default: 8081)
+    \\  --port <port>             HTTP listen port (env: HTTP_PORT, default: 3579)
     \\  --default-account <name>  Default account when ?account= is omitted (env: DEFAULT_ACCOUNT)
     \\  --token <token>           Require "Authorization: Bearer <token>" on API routes (env: API_TOKEN)
     \\  --help, -h                Show this help message
@@ -52,7 +52,7 @@ pub fn main(init: std.process.Init) !void {
     var listen_port: u16 = if (env.get("HTTP_PORT")) |s|
         try std.fmt.parseInt(u16, s, 10)
     else
-        8081;
+        3579;
     var default_account: ?[]const u8 = env.get("DEFAULT_ACCOUNT");
     var api_token: ?[]const u8 = if (env.get("API_TOKEN")) |t|
         if (t.len > 0) t else null

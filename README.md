@@ -1,4 +1,4 @@
-# cairn
+# Cairn
 
 Zig HTTP REST API, MIME parser, and embedded single-page Web UI built on top of a local **Neverest** `pimdir` store (`~/.local/state/neverest`).
 
@@ -34,7 +34,7 @@ zig build test --summary all
 ```sh
 zig build run
 # Custom options:
-zig build run -- --store ~/.local/state/neverest --host 127.0.0.1 --port 8081 --default-account gmail
+zig build run -- --store ~/.local/state/neverest --host 127.0.0.1 --port 3579 --default-account gmail
 ```
 
 Environment variables: `NEVEREST_STORE`, `HTTP_HOST`, `HTTP_PORT`, `DEFAULT_ACCOUNT`, `API_TOKEN`.
