@@ -4,9 +4,16 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Cairn</title>
+<script>
+  try {
+    const t = localStorage.getItem("cairn_theme");
+    if (t === "dark" || t === "light") document.documentElement.dataset.theme = t;
+  } catch {}
+</script>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231e3a8a'/%3E%3Cstop offset='100%25' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Crect x='12' y='6.5' width='8' height='4.8' rx='2.4' fill='%2393c5fd'/%3E%3Crect x='9.5' y='12.6' width='13' height='5.4' rx='2.7' fill='%23e0e7ff'/%3E%3Crect x='6.5' y='19.3' width='19' height='6.2' rx='3.1' fill='%23ffffff'/%3E%3C/svg%3E" />
 <style>
   :root {
+    color-scheme: light;
     --bg: #f6f7f9;
     --panel: #ffffff;
     --sidebar: #f0f2f5;
@@ -14,14 +21,21 @@
     --text: #181a1f;
     --muted: #5f6672;
     --accent: #2563eb;
+    --accent-solid: #2563eb;
     --accent-soft: #e8f0fe;
     --unread: #2563eb;
-    --hover: #f3f5f8;
+    --hover: #eef1f5;
     --danger: #dc2626;
     --ok: #16a34a;
+    --star: #d97706;
+    --toast-bg: #1e222a;
+    --toast-fg: #f3f4f6;
+    --toast-border: rgba(255, 255, 255, 0.22);
+    --toast-hover: rgba(255, 255, 255, 0.14);
   }
   @media (prefers-color-scheme: dark) {
-    :root {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
       --bg: #0f1115;
       --panel: #161920;
       --sidebar: #11141a;
@@ -29,12 +43,39 @@
       --text: #e6e9ef;
       --muted: #939aa8;
       --accent: #60a5fa;
+      --accent-solid: #2563eb;
       --accent-soft: #1d2a42;
-      --unread: #60a5fa;
+      --unread: #3b82f6;
       --hover: #1c212b;
       --danger: #f87171;
       --ok: #4ade80;
+      --star: #fbbf24;
+      --toast-bg: #252b37;
+      --toast-fg: #f3f4f6;
+      --toast-border: rgba(255, 255, 255, 0.18);
+      --toast-hover: rgba(255, 255, 255, 0.1);
     }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0f1115;
+    --panel: #161920;
+    --sidebar: #11141a;
+    --border: #262b36;
+    --text: #e6e9ef;
+    --muted: #939aa8;
+    --accent: #60a5fa;
+    --accent-solid: #2563eb;
+    --accent-soft: #1d2a42;
+    --unread: #3b82f6;
+    --hover: #1c212b;
+    --danger: #f87171;
+    --ok: #4ade80;
+    --star: #fbbf24;
+    --toast-bg: #252b37;
+    --toast-fg: #f3f4f6;
+    --toast-border: rgba(255, 255, 255, 0.18);
+    --toast-hover: rgba(255, 255, 255, 0.1);
   }
   * { box-sizing: border-box; }
   html, body {
@@ -154,11 +195,11 @@
   button:hover:not(:disabled) { background: var(--hover); }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
   button.primary {
-    background: var(--accent);
+    background: var(--accent-solid);
     color: #fff;
-    border-color: var(--accent);
+    border-color: var(--accent-solid);
   }
-  button.primary:hover:not(:disabled) { opacity: 0.9; background: var(--accent); }
+  button.primary:hover:not(:disabled) { opacity: 0.92; background: var(--accent-solid); }
   button.active {
     background: var(--accent-soft);
     border-color: var(--accent);
@@ -457,10 +498,31 @@
     background: color-mix(in srgb, var(--accent) 18%, transparent);
     border-color: color-mix(in srgb, var(--accent) 42%, transparent);
   }
+  .header-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 24px;
+    padding: 0;
+    font-size: 12px;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .header-icon-btn:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--hover);
+  }
+  .header-icon-btn svg {
+    width: 14px;
+    height: 14px;
+  }
   .act-btn.star-active {
-    color: #d97706;
-    background: color-mix(in srgb, #f59e0b 12%, transparent);
-    border-color: color-mix(in srgb, #f59e0b 32%, transparent);
+    color: var(--star);
+    background: color-mix(in srgb, var(--star) 14%, transparent);
+    border-color: color-mix(in srgb, var(--star) 34%, transparent);
   }
   .act-btn.star-active svg { opacity: 1; }
   .act-btn.img-active {
@@ -532,6 +594,9 @@
     height: 100%;
     border: none;
     background: #fff;
+  }
+  .html-frame.dark-email {
+    background: #171717;
   }
   .text-body {
     flex: 1;
@@ -768,9 +833,10 @@
     max-width: min(460px, calc(100vw - 40px));
     padding: 10px 14px;
     border-radius: 10px;
-    background: var(--text);
-    color: var(--panel);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    background: var(--toast-bg);
+    color: var(--toast-fg);
+    border: 1px solid var(--toast-border);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
     font-size: 13px;
   }
   .toast[hidden] { display: none; }
@@ -783,18 +849,18 @@
   .toast-btn {
     background: transparent;
     color: var(--accent);
-    border: 1px solid rgba(255, 255, 255, 0.25);
+    border: 1px solid var(--toast-border);
     padding: 3px 9px;
     border-radius: 6px;
     font-weight: 600;
     flex-shrink: 0;
   }
   .toast-btn:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.14);
+    background: var(--toast-hover);
   }
   .toast-close {
     background: transparent;
-    color: var(--panel);
+    color: var(--toast-fg);
     border: none;
     padding: 2px 5px;
     opacity: 0.7;
@@ -839,7 +905,10 @@
           </svg>
           <span class="brand-text">Cairn</span>
         </span>
-        <button id="helpBtn" title="Keyboard shortcuts (?)" style="padding:2px 7px;font-size:12px;">?</button>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button id="themeBtn" class="header-icon-btn" type="button" title="Toggle dark/light theme (t; Shift+click for system)" aria-label="Toggle theme"></button>
+          <button id="helpBtn" class="header-icon-btn" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+        </div>
       </div>
       <div class="sidebar-actions">
         <button id="composeBtn" class="primary" title="Compose email (c)" style="flex:1;">Compose</button>
@@ -971,6 +1040,7 @@
           <div class="shortcut-grid">
             <kbd>Ctrl+h / Ctrl+l</kbd><span>Switch left / middle / right pane</span>
             <kbd>b</kbd><span>Hide / show left sidebar</span>
+            <kbd>t</kbd><span>Toggle dark / light theme</span>
             <kbd>j / k</kbd><span>Move selection (or scroll reader)</span>
             <kbd>gg / ge / G</kbd><span>Jump to top / bottom of pane</span>
             <kbd>Enter / o</kbd><span>Activate highlighted sidebar item</span>
@@ -1048,6 +1118,7 @@
     currentEmail: null,
     viewMode: "html",
     allowRemoteImages: true,
+    darkEmailMode: true,
     searchQuery: "",
     searchScope: "all",
     searchTimer: null,
@@ -1337,8 +1408,11 @@
       starFilled: `<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>`,
       archive: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>`,
       trash: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>`,
+      moon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
       image: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>`,
     };
+    const isDarkUi = getEffectiveTheme() === "dark";
+    const useDarkEmail = isDarkUi && state.darkEmailMode && hasHtml;
     const flagsHtml = flags.map((f) => `<span class="flag-chip">${esc(f)}</span>`).join("");
     const attHtml = (m.attachments || [])
       .map((a) => `<span class="pill">📎 ${esc(a.filename)} (${esc(formatSize(a.size))})</span>`)
@@ -1368,6 +1442,7 @@
             `<button id="deleteBtn" class="act-btn danger-ghost${isDeleteArmed ? " armed" : ""}" title="Delete (d)">${ICONS.trash}<span>${isDeleteArmed ? "Confirm? (d)" : "Delete"}</span></button>` +
           `</div>` +
           `<div class="toolbar-group">` +
+            (isDarkUi && hasHtml ? `<button id="toggleDarkEmailBtn" class="act-btn${state.darkEmailMode ? " img-active" : ""}" title="Toggle dark background for HTML email">${ICONS.moon}<span>${state.darkEmailMode ? "Dim" : "Original"}</span></button>` : "") +
             (hasHtml && hasRemoteAssets ? `<button id="toggleImagesBtn" class="act-btn${state.allowRemoteImages ? " img-active" : ""}" title="Toggle remote images (i)">${ICONS.image}<span>${state.allowRemoteImages ? "Images" : "Show images"}</span></button>` : "") +
             (showSeg
               ? `<div class="seg-group" role="group" aria-label="View mode">` +
@@ -1383,13 +1458,18 @@
     const bodyEl = $("readerBody");
     if (mode === "html" && hasHtml) {
       const iframe = document.createElement("iframe");
-      iframe.className = "html-frame";
+      iframe.className = "html-frame" + (useDarkEmail ? " dark-email" : "");
       // Allow same-origin WITHOUT allow-scripts so keyboard scrolling works while all JS stays blocked.
       iframe.setAttribute("sandbox", "allow-same-origin");
       const csp = state.allowRemoteImages
         ? `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline' https: http:; img-src data: https: http:; font-src data: https: http:; object-src 'none'; frame-src 'none';">`
         : `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; object-src 'none'; frame-src 'none';">`;
-      iframe.srcdoc = injectCsp(m.html_body, csp);
+      const darkEmailHead = useDarkEmail
+        ? (/prefers-color-scheme:\s*dark/i.test(m.html_body)
+          ? `<meta name="color-scheme" content="light dark">`
+          : `<style>html{background:#fff!important;filter:invert(0.91) hue-rotate(180deg)!important;color-scheme:dark!important;}img,video,picture,svg,[style*="background-image"]{filter:invert(1) hue-rotate(180deg)!important;}</style>`)
+        : "";
+      iframe.srcdoc = injectCsp(m.html_body, csp + darkEmailHead);
       iframe.addEventListener("load", () => {
         try {
           const doc = iframe.contentDocument;
@@ -1436,6 +1516,8 @@
       bodyEl.innerHTML = `<div class="empty">(empty body)</div>`;
     }
 
+    const darkEmailBtn = $("toggleDarkEmailBtn");
+    if (darkEmailBtn) darkEmailBtn.onclick = () => { state.darkEmailMode = !state.darkEmailMode; renderReader(); };
     const imgBtn = $("toggleImagesBtn");
     if (imgBtn) imgBtn.onclick = () => { state.allowRemoteImages = !state.allowRemoteImages; renderReader(); };
     const htmlBtn = $("modeHtml");
@@ -2531,6 +2613,7 @@
 
     if (k === "0") { e.preventDefault(); selectAllInboxes(); return; }
     if (k === "b") { e.preventDefault(); toggleSidebar(); return; }
+    if (k === "t") { e.preventDefault(); toggleTheme(); return; }
     if (k === "a") {
       if (state.accounts.length === 0) return;
       e.preventDefault();
@@ -2938,6 +3021,54 @@
       e.preventDefault();
       saveDraftFromCompose();
     }
+  });
+
+  const THEME_KEY = "cairn_theme";
+  const THEME_SUN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`;
+  const THEME_MOON_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`;
+  const darkMediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+  function getEffectiveTheme() {
+    const explicit = document.documentElement.dataset.theme;
+    if (explicit === "dark" || explicit === "light") return explicit;
+    return darkMediaQuery.matches ? "dark" : "light";
+  }
+
+  function renderThemeBtn() {
+    const btn = $("themeBtn");
+    if (!btn) return;
+    const eff = getEffectiveTheme();
+    const explicit = document.documentElement.dataset.theme || "system";
+    btn.innerHTML = eff === "dark" ? THEME_SUN_SVG : THEME_MOON_SVG;
+    btn.title = `Theme: ${explicit} (t to toggle, Shift+click for system)`;
+  }
+
+  function setTheme(mode) {
+    if (mode === "dark" || mode === "light") {
+      document.documentElement.dataset.theme = mode;
+      try { localStorage.setItem(THEME_KEY, mode); } catch {}
+    } else {
+      delete document.documentElement.dataset.theme;
+      try { localStorage.removeItem(THEME_KEY); } catch {}
+    }
+    renderThemeBtn();
+    if (state.currentEmail) renderReader();
+  }
+
+  function toggleTheme() {
+    setTheme(getEffectiveTheme() === "dark" ? "light" : "dark");
+  }
+
+  renderThemeBtn();
+  darkMediaQuery.addEventListener("change", () => {
+    if (!document.documentElement.dataset.theme) {
+      renderThemeBtn();
+      if (state.currentEmail) renderReader();
+    }
+  });
+  $("themeBtn").addEventListener("click", (e) => {
+    if (e.shiftKey) setTheme("system");
+    else toggleTheme();
   });
 
   $("allInboxesBtn").addEventListener("click", selectAllInboxes);

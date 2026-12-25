@@ -43,6 +43,13 @@ pub const Email = struct {
 pub const ParseError = error{OutOfMemory};
 
 const max_multipart_depth = 16;
+const max_inline_image_bytes = 2 * 1024 * 1024; // 2 MiB per inline cid: image
+
+const InlinePart = struct {
+    cid: []const u8,
+    content_type: []const u8,
+    data: []const u8,
+};
 
 /// Splits an RFC 5322 message (or MIME entity) into raw headers and body,
 /// choosing whichever header terminator (`\r\n\r\n` or `\n\n`) appears first.
@@ -163,7 +170,13 @@ pub fn parseEmail(arena: Allocator, raw_message: []const u8) ParseError!Email {
     };
 
     var attachments: std.ArrayList(Attachment) = .empty;
-    try parseEntity(arena, headers, split.body, &email, &attachments, 0);
+    var inlines: std.ArrayList(InlinePart) = .empty;
+    try parseEntity(arena, headers, split.body, &email, &attachments, &inlines, 0);
+    if (email.html_body) |html| {
+        if (inlines.items.len > 0) {
+            email.html_body = try replaceCidUrls(arena, html, inlines.items);
+        }
+    }
     email.attachments = try attachments.toOwnedSlice(arena);
     return email;
 }
@@ -174,6 +187,7 @@ fn parseEntity(
     body: []const u8,
     email: *Email,
     attachments: *std.ArrayList(Attachment),
+    inlines: *std.ArrayList(InlinePart),
     depth: usize,
 ) ParseError!void {
     if (depth > max_multipart_depth) return;
@@ -182,12 +196,13 @@ fn parseEntity(
     const media_type = extractMediaType(ct_raw);
     const disp_raw = findHeader(headers, "Content-Disposition") orelse "";
     const cte = findHeader(headers, "Content-Transfer-Encoding") orelse "";
+    const cid_raw = findHeader(headers, "Content-ID");
 
     if (startsWithIgnoreCase(media_type, "multipart/")) {
         if (extractParam(ct_raw, "boundary")) |boundary_raw| {
             const boundary = try arena.dupe(u8, boundary_raw);
             defer arena.free(boundary);
-            try parseMultipart(arena, body, boundary, email, attachments, depth + 1);
+            try parseMultipart(arena, body, boundary, email, attachments, inlines, depth + 1);
             return;
         }
         // Malformed multipart/* without boundary: keep text if empty instead of making an unnamed attachment.
@@ -199,13 +214,29 @@ fn parseEntity(
 
     const decoded = try decodeBody(arena, body, cte);
 
-    const is_attachment = startsWithIgnoreCase(mem.trim(u8, disp_raw, " \t"), "attachment");
+    const disp_trimmed = mem.trim(u8, disp_raw, " \t");
+    const is_attachment = startsWithIgnoreCase(disp_trimmed, "attachment");
     const filename = if (extractParam(disp_raw, "filename")) |f|
         try decodeEncodedWords(arena, f)
     else if (extractParam(ct_raw, "name")) |n|
         try decodeEncodedWords(arena, n)
     else
         null;
+
+    // Inline Content-ID images are embedded into html_body as data: URIs instead of listed as attachments.
+    if (!is_attachment and cid_raw != null and startsWithIgnoreCase(media_type, "image/") and isSafeMediaType(media_type)) {
+        const cid = normalizeContentId(cid_raw.?);
+        if (cid.len > 0) {
+            if (decoded.len <= max_inline_image_bytes) {
+                try inlines.append(arena, .{
+                    .cid = try arena.dupe(u8, cid),
+                    .content_type = try arena.dupe(u8, media_type),
+                    .data = decoded,
+                });
+            }
+            return;
+        }
+    }
 
     if (is_attachment or (filename != null and !ascii.eqlIgnoreCase(media_type, "text/plain") and !ascii.eqlIgnoreCase(media_type, "text/html"))) {
         try attachments.append(arena, .{
@@ -246,6 +277,7 @@ fn parseMultipart(
     boundary: []const u8,
     email: *Email,
     attachments: *std.ArrayList(Attachment),
+    inlines: *std.ArrayList(InlinePart),
     depth: usize,
 ) ParseError!void {
     if (boundary.len == 0) return;
@@ -268,7 +300,7 @@ fn parseMultipart(
             const part = body[pos..part_end];
             const split = splitHeaderAndBody(part);
             const part_headers = try parseHeaders(arena, split.headers);
-            try parseEntity(arena, part_headers, split.body, email, attachments, depth);
+            try parseEntity(arena, part_headers, split.body, email, attachments, inlines, depth);
         }
 
         // Closing boundary `--boundary--`.
@@ -600,6 +632,66 @@ fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
 }
 
+fn normalizeContentId(raw: []const u8) []const u8 {
+    var s = mem.trim(u8, raw, " \t\r\n");
+    if (s.len >= 2 and s[0] == '<' and s[s.len - 1] == '>') {
+        s = mem.trim(u8, s[1 .. s.len - 1], " \t");
+    }
+    return s;
+}
+
+fn isSafeMediaType(mt: []const u8) bool {
+    if (mt.len == 0 or mt.len > 64) return false;
+    for (mt) |c| {
+        const ok = ascii.isAlphanumeric(c) or c == '/' or c == '+' or c == '-' or c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn isCidDelimiter(c: u8) bool {
+    return c == '"' or c == '\'' or c == ')' or c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == '>';
+}
+
+fn replaceCidUrls(arena: Allocator, html: []const u8, inlines: []const InlinePart) ParseError![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    var changed = false;
+
+    while (i < html.len) {
+        if (i + 4 <= html.len and ascii.eqlIgnoreCase(html[i .. i + 4], "cid:")) {
+            const rest = html[i + 4 ..];
+            var matched: ?InlinePart = null;
+            for (inlines) |item| {
+                if (rest.len >= item.cid.len and ascii.eqlIgnoreCase(rest[0..item.cid.len], item.cid)) {
+                    const after_idx = item.cid.len;
+                    if (after_idx == rest.len or isCidDelimiter(rest[after_idx])) {
+                        matched = item;
+                        break;
+                    }
+                }
+            }
+            if (matched) |item| {
+                const enc = std.base64.standard.Encoder;
+                const b64_len = enc.calcSize(item.data.len);
+                const b64_buf = try arena.alloc(u8, b64_len);
+                const b64 = enc.encode(b64_buf, item.data);
+                try out.appendSlice(arena, "data:");
+                try out.appendSlice(arena, item.content_type);
+                try out.appendSlice(arena, ";base64,");
+                try out.appendSlice(arena, b64);
+                i += 4 + item.cid.len;
+                changed = true;
+                continue;
+            }
+        }
+        try out.append(arena, html[i]);
+        i += 1;
+    }
+    if (!changed) return html;
+    return out.toOwnedSlice(arena);
+}
+
 test "parse simple plain text email with folded header" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -732,4 +824,40 @@ test "convert iso-8859-1 and windows-1252 emails and headers to valid UTF-8" {
     // Unknown charset with invalid UTF-8 bytes falls back to U+FFFD rather than JSON byte arrays.
     const sanitized = try convertToUtf8(arena, "ok\xFFbad", "unknown-charset");
     try std.testing.expectEqualStrings("ok\xEF\xBF\xBDbad", sanitized);
+}
+
+test "inline cid images render as data URIs and stay out of attachments" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw =
+        "Subject: Inline Logo\r\n" ++
+        "Content-Type: multipart/related; boundary=\"REL\"\r\n" ++
+        "\r\n" ++
+        "--REL\r\n" ++
+        "Content-Type: text/html; charset=utf-8\r\n" ++
+        "\r\n" ++
+        "<img src=\"cid:logo@example.com\"><img src=\"cid:logo@example.com2\">\r\n" ++
+        "--REL\r\n" ++
+        "Content-Type: image/png\r\n" ++
+        "Content-Disposition: inline\r\n" ++
+        "Content-ID: <logo@example.com>\r\n" ++
+        "Content-Transfer-Encoding: base64\r\n" ++
+        "\r\n" ++
+        "iVBORw==\r\n" ++
+        "--REL\r\n" ++
+        "Content-Type: application/pdf; name=\"doc.pdf\"\r\n" ++
+        "Content-Disposition: attachment; filename=\"doc.pdf\"\r\n" ++
+        "Content-Transfer-Encoding: base64\r\n" ++
+        "\r\n" ++
+        "SGVsbG8=\r\n" ++
+        "--REL--\r\n";
+
+    const email = try parseEmail(arena, raw);
+    try std.testing.expectEqual(@as(usize, 1), email.attachments.len);
+    try std.testing.expectEqualStrings("doc.pdf", email.attachments[0].filename);
+    try std.testing.expect(mem.find(u8, email.html_body.?, "src=\"data:image/png;base64,iVBORw==\"") != null);
+    // Prefix match must not rewrite cid:logo@example.com2.
+    try std.testing.expect(mem.find(u8, email.html_body.?, "src=\"cid:logo@example.com2\"") != null);
 }
