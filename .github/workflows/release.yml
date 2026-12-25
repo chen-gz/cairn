@@ -38,7 +38,6 @@ jobs:
             cp "${prefix}/bin/cairn" README.md "stage/${pkg}/"
             tar -C stage -czf "dist/${pkg}.tar.gz" "${pkg}"
           done
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
           ls -lh dist/
 
       - name: Publish GitHub Release
@@ -48,4 +47,3 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
-            dist/SHA256SUMS.txt
