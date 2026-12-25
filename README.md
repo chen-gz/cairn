@@ -55,6 +55,7 @@ All `/accounts/{name}/...` routes also accept `?account=<name>` on the non-prefi
 | --- | --- | --- |
 | `GET` | `/` (or `/index.html`) | Embedded single-page Web UI (exempt from Bearer auth) |
 | `GET` | `/health` | Health check (exempt from Bearer auth) |
+| `GET` | `/events` | Server-Sent Events stream driven by `kqueue` (macOS) / `inotify` (Linux) on `pimdir.db` & `-wal` |
 | `GET` | `/accounts` | List accounts with mailbox/total/unread counts |
 | `POST` | `/sync?account=<name>&queue_only=0` | Run `neverest --json [-a <name>] sync [--queue-only]` |
 | `GET` | `/mailboxes?account=<name>` | List mailboxes with total and unread counts |

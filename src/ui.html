@@ -1562,11 +1562,14 @@
         merged.errors.push(...q.errors);
         merged.refused.push(...q.refused);
       }
+      const prevSig = JSON.stringify([state.queue.actions, state.queue.parked, state.queue.unpushed, state.queue.refused]);
+      const nextSig = JSON.stringify([merged.actions, merged.parked, merged.unpushed, merged.refused]);
+      const qChanged = prevSig !== nextSig;
       state.queue = merged;
       const count = merged.actions.length + merged.parked.length + merged.unpushed.length;
       $("queueCount").textContent = String(count);
-      if (state.emails.length > 0) renderEmailList();
-      if (!$("queueModal").hidden) renderQueueModal();
+      if (qChanged && state.emails.length > 0) renderEmailList();
+      if (qChanged && !$("queueModal").hidden) renderQueueModal();
     } catch (err) {
       $("queueCount").textContent = "?";
     }
@@ -2089,6 +2092,11 @@
     syncBtn.disabled = true;
     applyBtn.disabled = true;
     syncNowBtn.disabled = true;
+    state.syncing = true;
+    if (liveRefreshTimer) {
+      clearTimeout(liveRefreshTimer);
+      liveRefreshTimer = null;
+    }
     const syncAll = state.unifiedInbox && !queueOnly;
     const syncLabel = syncAll ? "all accounts" : (state.account || "all");
     setStatus(queueOnly ? `Applying local queue (${syncLabel})...` : `Syncing ${syncLabel}...`);
@@ -2096,20 +2104,27 @@
       const base = (!syncAll && state.account) ? `/accounts/${encodeURIComponent(state.account)}/sync` : "/sync";
       const url = queueOnly ? `${base}?queue_only=1` : base;
       await api(url, { method: "POST" });
-      await loadAccounts();
-      await loadMailboxes();
-      await loadEmails();
-      await loadQueue();
+      await Promise.all([
+        loadAccounts(),
+        loadMailboxes(),
+        loadEmails({ silent: true }),
+        loadQueue(),
+      ]);
       if (state.currentEmail) {
         const mb = encodeURIComponent(state.currentEmail.mailbox);
         const refreshed = await api(`/accounts/${encodeURIComponent(state.currentEmail.account)}/emails/${state.currentEmail.id}?mailbox=${mb}`).catch(() => null);
-        state.currentEmail = refreshed;
-        renderReader();
+        if (!refreshed || JSON.stringify(refreshed.flags) !== JSON.stringify(state.currentEmail.flags)) {
+          state.currentEmail = refreshed;
+          renderReader();
+        }
       }
       setStatus(queueOnly ? "Applied local queue" : "Synced", "ok");
     } catch (err) {
       setStatus("Sync failed: " + err.message, "err");
     } finally {
+      state.syncing = false;
+      state.ignoreEventsUntil = Date.now() + 1000;
+      liveRefreshPending = false;
       syncBtn.disabled = false;
       applyBtn.disabled = false;
       syncNowBtn.disabled = false;
@@ -2118,12 +2133,18 @@
 
   async function loadAccounts() {
     const data = await api("/accounts");
-    state.accounts = data.accounts || [];
-    if (!state.account && state.accounts.length > 0) {
+    const nextAccounts = data.accounts || [];
+    const prevSig = JSON.stringify(state.accounts);
+    const nextSig = JSON.stringify(nextAccounts);
+    const needDefault = !state.account && nextAccounts.length > 0;
+    state.accounts = nextAccounts;
+    if (needDefault) {
       const def = state.accounts.find((a) => a.is_default) || state.accounts[0];
       state.account = def.name;
     }
-    renderAccounts();
+    if (needDefault || prevSig !== nextSig) {
+      renderAccounts();
+    }
   }
 
   async function loadMailboxes() {
@@ -2132,27 +2153,39 @@
     const reqAccount = state.account;
     const data = await api(`/accounts/${encodeURIComponent(reqAccount)}/mailboxes`);
     if (seq !== state.mailboxesReqSeq || state.account !== reqAccount) return;
-    state.mailboxes = sortMailboxes(data.mailboxes || []);
+    const nextMailboxes = sortMailboxes(data.mailboxes || []);
+    const prevSig = JSON.stringify([state.mailboxes, state.mailbox]);
+    state.mailboxes = nextMailboxes;
     if (!state.mailboxes.some((m) => m.name === state.mailbox)) {
       const inbox = state.mailboxes.find((m) => m.name.toUpperCase() === "INBOX") || state.mailboxes[0];
       state.mailbox = inbox ? inbox.name : "INBOX";
     }
-    renderMailboxes();
+    const nextSig = JSON.stringify([state.mailboxes, state.mailbox]);
+    if (prevSig !== nextSig) {
+      renderMailboxes();
+    }
   }
 
   async function refreshUnifiedInboxCounts() {
     try {
       const data = await api("/emails?scope=inboxes&limit=1&offset=0");
-      state.inboxTotal = data.total || 0;
-      state.inboxUnreadTotal = data.unread || 0;
-      renderAccounts();
+      const nextTotal = data.total || 0;
+      const nextUnread = data.unread || 0;
+      if (nextTotal !== state.inboxTotal || nextUnread !== state.inboxUnreadTotal) {
+        state.inboxTotal = nextTotal;
+        state.inboxUnreadTotal = nextUnread;
+        renderAccounts();
+      }
     } catch {}
   }
 
-  async function loadEmails() {
+  async function loadEmails(opts = {}) {
+    const silent = Boolean(opts && opts.silent);
     if (!state.account && state.searchScope !== "all" && !state.unifiedInbox) return;
     const seq = ++state.emailsReqSeq;
-    $("emailList").innerHTML = `<div class="empty">Loading...</div>`;
+    if (!silent) {
+      $("emailList").innerHTML = `<div class="empty">Loading...</div>`;
+    }
     let url;
     if (state.searchQuery.length > 0) {
       const params = new URLSearchParams({
@@ -2171,14 +2204,22 @@
     }
     const data = await api(url);
     if (seq !== state.emailsReqSeq) return;
-    state.emails = data.emails || [];
-    state.total = data.total || 0;
+    const nextEmails = data.emails || [];
+    const nextTotal = data.total || 0;
+    const nextUnread = data.unread || 0;
+    const changed = nextTotal !== state.total || JSON.stringify(nextEmails) !== JSON.stringify(state.emails);
+    state.emails = nextEmails;
+    state.total = nextTotal;
     if (!state.searchQuery && state.unifiedInbox) {
-      state.inboxTotal = data.total || 0;
-      state.inboxUnreadTotal = data.unread || 0;
-      renderAccounts();
+      if (nextTotal !== state.inboxTotal || nextUnread !== state.inboxUnreadTotal) {
+        state.inboxTotal = nextTotal;
+        state.inboxUnreadTotal = nextUnread;
+        renderAccounts();
+      }
     }
-    renderEmailList();
+    if (!silent || changed) {
+      renderEmailList();
+    }
   }
 
   async function selectAllInboxes() {
@@ -3118,6 +3159,7 @@
     localStorage.removeItem("cairn_token");
     state.token = "";
     $("helpModal").hidden = true;
+    connectEventStream();
     setStatus("Saved API token cleared", "ok");
   });
   $("undoToastBtn").addEventListener("click", undoLastAction);
@@ -3138,6 +3180,80 @@
   $("applyLocalBtn").addEventListener("click", () => runSync(true));
   $("syncNowBtn").addEventListener("click", () => runSync(false));
 
+  let eventSource = null;
+  let liveRefreshTimer = null;
+  let liveRefreshing = false;
+  let liveRefreshPending = false;
+
+  async function refreshLiveState() {
+    if (state.syncing || Date.now() < (state.ignoreEventsUntil || 0)) {
+      return;
+    }
+    if (document.visibilityState === "hidden") {
+      liveRefreshPending = true;
+      return;
+    }
+    if (liveRefreshing) {
+      liveRefreshPending = true;
+      return;
+    }
+    liveRefreshing = true;
+    try {
+      const tasks = [
+        loadAccounts(),
+        loadEmails({ silent: true }),
+        loadQueue(),
+      ];
+      if (!state.unifiedInbox) {
+        tasks.push(loadMailboxes());
+        tasks.push(refreshUnifiedInboxCounts());
+      }
+      await Promise.all(tasks);
+    } catch {
+      // Quietly ignore transient errors during background refresh.
+    } finally {
+      liveRefreshing = false;
+      if (liveRefreshPending && document.visibilityState !== "hidden") {
+        liveRefreshPending = false;
+        scheduleLiveRefresh();
+      }
+    }
+  }
+
+  function scheduleLiveRefresh() {
+    if (state.syncing || Date.now() < (state.ignoreEventsUntil || 0)) return;
+    if (liveRefreshTimer) clearTimeout(liveRefreshTimer);
+    liveRefreshTimer = setTimeout(() => {
+      liveRefreshTimer = null;
+      refreshLiveState();
+    }, 300);
+  }
+
+  function connectEventStream() {
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    if (typeof EventSource !== "function") return;
+    const url = state.token ? `/events?token=${encodeURIComponent(state.token)}` : "/events";
+    try {
+      eventSource = new EventSource(url);
+      eventSource.addEventListener("change", () => {
+        scheduleLiveRefresh();
+      });
+    } catch {}
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && liveRefreshPending) {
+      liveRefreshPending = false;
+      scheduleLiveRefresh();
+    }
+  });
+  window.addEventListener("beforeunload", () => {
+    if (eventSource) eventSource.close();
+  });
+
   (async () => {
     try {
       setStatus("Loading...");
@@ -3146,6 +3262,7 @@
       await loadEmails();
       await loadQueue();
       if (!state.unifiedInbox) await refreshUnifiedInboxCounts();
+      connectEventStream();
       setStatus("Ready", "ok");
     } catch (err) {
       setStatus(err.message, "err");

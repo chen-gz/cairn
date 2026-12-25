@@ -3,6 +3,7 @@
 pub const mime = @import("mime.zig");
 pub const neverest = @import("neverest.zig");
 pub const server = @import("server.zig");
+pub const watcher = @import("watcher.zig");
 
 pub const Email = mime.Email;
 pub const EmailHeaders = mime.EmailHeaders;
@@ -25,4 +26,5 @@ test {
     _ = mime;
     _ = neverest;
     _ = server;
+    _ = watcher;
 }

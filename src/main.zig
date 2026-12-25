@@ -25,6 +25,7 @@ const usage =
     \\Endpoints (all /accounts/{name}/... variants are also supported):
     \\  GET    /                                         Embedded single-page Web UI
     \\  GET    /health                                   Health check
+    \\  GET    /events                                   SSE stream for live pimdir.db updates (kqueue/inotify)
     \\  GET    /accounts                                 List accounts and counts
     \\  POST   /sync?account=<name>&queue_only=0         Run neverest --json sync [--queue-only]
     \\  GET    /mailboxes?account=<name>                 List mailboxes and counts

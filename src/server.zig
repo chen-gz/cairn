@@ -6,10 +6,13 @@ const ascii = std.ascii;
 const Allocator = mem.Allocator;
 
 const neverest = @import("neverest.zig");
+const watcher = @import("watcher.zig");
 
 const ui_html = @embedFile("ui.html");
 const max_request_body: usize = 64 * 1024; // 64 KiB
 const max_concurrent_conns: usize = 64;
+const max_sse_conns: usize = 16;
+const sse_heartbeat_secs: i64 = 25;
 
 pub const RequestHeaders = struct {
     authorization: ?[]const u8 = null,
@@ -56,6 +59,7 @@ pub const MoveEmailBody = struct {
 pub const Route = union(enum) {
     index,
     health,
+    events,
     accounts,
     sync: struct {
         account: ?[]const u8,
@@ -235,6 +239,7 @@ pub fn parseRoute(arena: Allocator, target: []const u8, method: http.Method) !Ro
 
     if (mem.eql(u8, path, "/") or mem.eql(u8, path, "/index.html")) return .index;
     if (mem.eql(u8, path, "/health")) return .health;
+    if (mem.eql(u8, path, "/events")) return .events;
     if (mem.eql(u8, path, "/accounts")) return .accounts;
 
     var scoped_account: ?[]const u8 = null;
@@ -442,7 +447,7 @@ pub fn dispatch(
     }
 
     switch (route) {
-        .index, .health => unreachable,
+        .index, .health, .events => unreachable,
         .not_found => return .{
             .status = .not_found,
             .body = try jsonError(arena, "not found"),
@@ -647,6 +652,12 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
     };
 
     var active_conns: std.atomic.Value(usize) = .init(0);
+    var active_sse: std.atomic.Value(usize) = .init(0);
+    var event_hub: watcher.EventHub = .{};
+
+    watcher.startStoreWatcher(gpa, io, cfg.store_root, &event_hub) catch |err| {
+        std.log.warn("failed to start store watcher: {s}", .{@errorName(err)});
+    };
 
     const addr = try Io.net.IpAddress.parse(cfg.listen_host, cfg.listen_port);
     var listener = try addr.listen(io, .{ .reuse_address = true });
@@ -669,13 +680,60 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
             stream.close(io);
             continue;
         }
-        const thread = std.Thread.spawn(.{}, serveConnection, .{ gpa, io, stream, cfg.api_token, nv_backend.backend(), &active_conns }) catch |err| {
+        const thread = std.Thread.spawn(.{}, serveConnection, .{ gpa, io, stream, cfg.api_token, nv_backend.backend(), &active_conns, &active_sse, &event_hub }) catch |err| {
             _ = active_conns.fetchSub(1, .monotonic);
             std.log.err("spawn failed: {s}", .{@errorName(err)});
             stream.close(io);
             continue;
         };
         thread.detach();
+    }
+}
+
+fn serveSse(
+    io: Io,
+    writer: *Io.Writer,
+    hub: *watcher.EventHub,
+    active_sse: *std.atomic.Value(usize),
+) void {
+    const prev_sse = active_sse.fetchAdd(1, .monotonic);
+    if (prev_sse >= max_sse_conns) {
+        _ = active_sse.fetchSub(1, .monotonic);
+        writer.writeAll(
+            "HTTP/1.1 503 Service Unavailable\r\n" ++
+                "Content-Type: application/json; charset=utf-8\r\n" ++
+                "Connection: close\r\n" ++
+                "Content-Length: 31\r\n\r\n" ++
+                "{\"error\":\"too many SSE clients\"}",
+        ) catch {};
+        writer.flush() catch {};
+        return;
+    }
+    defer _ = active_sse.fetchSub(1, .monotonic);
+
+    writer.writeAll(
+        "HTTP/1.1 200 OK\r\n" ++
+            "Content-Type: text/event-stream; charset=utf-8\r\n" ++
+            "Cache-Control: no-cache\r\n" ++
+            "X-Accel-Buffering: no\r\n" ++
+            "Connection: close\r\n\r\n" ++
+            ": connected\n\n",
+    ) catch return;
+    writer.flush() catch return;
+
+    var last_ver = hub.current(io);
+    while (true) {
+        const next_ver = hub.waitForChange(io, last_ver, sse_heartbeat_secs);
+        if (next_ver != last_ver) {
+            last_ver = next_ver;
+            var msg_buf: [64]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "event: change\ndata: {{\"v\":{d}}}\n\n", .{next_ver}) catch return;
+            writer.writeAll(msg) catch return;
+            writer.flush() catch return;
+        } else {
+            writer.writeAll(": ping\n\n") catch return;
+            writer.flush() catch return;
+        }
     }
 }
 
@@ -686,8 +744,13 @@ fn serveConnection(
     api_token: ?[]const u8,
     backend: Backend,
     active_conns: *std.atomic.Value(usize),
+    active_sse: *std.atomic.Value(usize),
+    event_hub: *watcher.EventHub,
 ) void {
-    defer _ = active_conns.fetchSub(1, .monotonic);
+    var released_conn = false;
+    defer if (!released_conn) {
+        _ = active_conns.fetchSub(1, .monotonic);
+    };
     defer stream.close(io);
 
     var recv_buf: [16 * 1024]u8 = undefined;
@@ -738,6 +801,30 @@ fn serveConnection(
             }
         }
 
+        // Handle SSE live-update stream directly without buffering the whole response.
+        if (method == .GET and isEventsPath(target)) {
+            if (api_token) |expected| {
+                const q_tok = getEventsQueryToken(arena, target);
+                const bearer_ok = checkBearerToken(req_headers.authorization, expected);
+                const query_ok = if (q_tok) |t| (t.len == expected.len and mem.eql(u8, t, expected)) else false;
+                if (!bearer_ok and !query_ok) {
+                    req.respond("{\"error\":\"unauthorized\"}", .{
+                        .status = .unauthorized,
+                        .keep_alive = false,
+                        .extra_headers = &.{
+                            .{ .name = "content-type", .value = "application/json; charset=utf-8" },
+                        },
+                    }) catch {};
+                    return;
+                }
+            }
+            // Move connection slot from normal API pool to dedicated SSE pool.
+            _ = active_conns.fetchSub(1, .monotonic);
+            released_conn = true;
+            serveSse(io, &stream_writer.interface, event_hub, active_sse);
+            return;
+        }
+
         // Read/drain request body whenever present so keep-alive connections never lose framing.
         var req_body: []const u8 = "";
         if (method == .POST or has_body) {
@@ -786,6 +873,22 @@ fn serveConnection(
 
         if (!keep_alive) return;
     }
+}
+
+fn isEventsPath(target: []const u8) bool {
+    const q_idx = mem.findScalar(u8, target, '?');
+    const path_raw = if (q_idx) |i| target[0..i] else target;
+    const path = if (path_raw.len > 1 and path_raw[path_raw.len - 1] == '/')
+        path_raw[0 .. path_raw.len - 1]
+    else
+        path_raw;
+    return mem.eql(u8, path, "/events");
+}
+
+fn getEventsQueryToken(arena: Allocator, target: []const u8) ?[]const u8 {
+    const q_idx = mem.findScalar(u8, target, '?') orelse return null;
+    const raw = getQueryParam(target[q_idx + 1 ..], "token") orelse return null;
+    return percentDecodeQuery(arena, raw) catch null;
 }
 
 fn checkSameOrigin(origin_opt: ?[]const u8, host_opt: ?[]const u8) bool {
