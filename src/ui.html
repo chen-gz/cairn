@@ -1467,7 +1467,7 @@
       const darkEmailHead = useDarkEmail
         ? (/prefers-color-scheme:\s*dark/i.test(m.html_body)
           ? `<meta name="color-scheme" content="light dark">`
-          : `<style>html{background:#fff!important;filter:invert(0.91) hue-rotate(180deg)!important;color-scheme:dark!important;}img,video,picture,svg,[style*="background-image"]{filter:invert(1) hue-rotate(180deg)!important;}</style>`)
+          : `<style>html{min-height:100%!important;background:#fff!important;color:#000!important;color-scheme:light!important;filter:invert(0.91) hue-rotate(180deg)!important;}img,video,picture,svg,[style*="background-image"]{filter:invert(1) hue-rotate(180deg)!important;}</style>`)
         : "";
       iframe.srcdoc = injectCsp(m.html_body, csp + darkEmailHead);
       iframe.addEventListener("load", () => {
