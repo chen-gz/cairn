@@ -1,10 +1,8 @@
 const std = @import("std");
-const build_options = @import("build_options");
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 
-pub const enabled: bool = build_options.use_libsqlite3;
 pub const max_sqlite_output: usize = 64 * 1024 * 1024; // 64 MiB
 
 const max_idle_conns: usize = 4;
@@ -26,6 +24,8 @@ const SQLITE_READONLY: c_int = 8;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_OPEN_READONLY: c_int = 0x00000001;
+const SQLITE_OPEN_READWRITE: c_int = 0x00000002;
+const SQLITE_OPEN_CREATE: c_int = 0x00000004;
 const SQLITE_OPEN_NOMUTEX: c_int = 0x00008000;
 const SQLITE_INTEGER: c_int = 1;
 const SQLITE_FLOAT: c_int = 2;
@@ -33,7 +33,7 @@ const SQLITE_TEXT: c_int = 3;
 const SQLITE_BLOB: c_int = 4;
 const SQLITE_NULL: c_int = 5;
 
-const c = if (enabled) struct {
+const c = struct {
     extern "c" fn sqlite3_open_v2(filename: [*:0]const u8, ppDb: *?*sqlite3, flags: c_int, zVfs: ?[*:0]const u8) c_int;
     extern "c" fn sqlite3_close_v2(db: *sqlite3) c_int;
     extern "c" fn sqlite3_busy_timeout(db: *sqlite3, ms: c_int) c_int;
@@ -47,8 +47,9 @@ const c = if (enabled) struct {
     extern "c" fn sqlite3_column_double(pStmt: *sqlite3_stmt, iCol: c_int) f64;
     extern "c" fn sqlite3_column_text(pStmt: *sqlite3_stmt, iCol: c_int) ?[*]const u8;
     extern "c" fn sqlite3_column_bytes(pStmt: *sqlite3_stmt, iCol: c_int) c_int;
+    extern "c" fn sqlite3_exec(db: *sqlite3, sql: [*:0]const u8, callback: ?*const anyopaque, ctx: ?*anyopaque, errmsg: ?*?[*:0]u8) c_int;
     extern "c" fn sqlite3_errmsg(db: *sqlite3) [*:0]const u8;
-} else struct {};
+};
 
 const Handle = struct {
     db: *sqlite3,
@@ -70,7 +71,6 @@ pub const Pool = struct {
     }
 
     pub fn deinit(self: *Pool) void {
-        if (!enabled) return;
         for (self.idle[0..self.idle_len]) |slot| {
             if (slot) |db| _ = c.sqlite3_close_v2(db);
         }
@@ -82,8 +82,6 @@ pub const Pool = struct {
     }
 
     fn acquire(self: *Pool, io: Io, db_path: []const u8) Error!Handle {
-        if (!enabled) return error.SqliteFailed;
-
         const st = Io.Dir.cwd().statFile(io, db_path, .{}) catch |err| {
             std.log.err("sqlite3 stat failed ({s}): {s}", .{ db_path, @errorName(err) });
             return error.SqliteFailed;
@@ -120,7 +118,6 @@ pub const Pool = struct {
     }
 
     fn release(self: *Pool, io: Io, db_path: []const u8, handle: Handle) void {
-        if (!enabled) return;
         self.mutex.lockUncancelable(io);
         const can_pool = self.idle_len < max_idle_conns and
             self.db_path.len > 0 and
@@ -162,7 +159,6 @@ fn openReadOnly(db_path: []const u8) Error!*sqlite3 {
 
 /// Executes a single read-only SQL query and returns a JSON array matching `sqlite3 -json`.
 pub fn queryJson(pool: ?*Pool, io: Io, arena: Allocator, db_path: []const u8, sql: []const u8) Error![]u8 {
-    if (!enabled) return error.SqliteFailed;
     if (sql.len > std.math.maxInt(c_int)) return error.SqliteFailed;
 
     var pooled_handle: ?Handle = null;
@@ -179,6 +175,22 @@ pub fn queryJson(pool: ?*Pool, io: Io, arena: Allocator, db_path: []const u8, sq
         }
     }
 
+    return queryOnConnection(db, arena, sql);
+}
+
+pub fn queryPairJson(pool: ?*Pool, io: Io, arena: Allocator, db_path: []const u8, first: []const u8, second: []const u8) Error![2][]u8 {
+    const handle = if (pool) |p| try p.acquire(io, db_path) else Handle{ .db = try openReadOnly(db_path), .inode = 0 };
+    const db = handle.db;
+    defer if (pool) |p| p.release(io, db_path, handle) else {
+        _ = c.sqlite3_close_v2(db);
+    };
+    if (c.sqlite3_exec(db, "BEGIN", null, null, null) != SQLITE_OK) return error.SqliteFailed;
+    defer _ = c.sqlite3_exec(db, "ROLLBACK", null, null, null);
+    return .{ try queryOnConnection(db, arena, first), try queryOnConnection(db, arena, second) };
+}
+
+fn queryOnConnection(db: *sqlite3, arena: Allocator, sql: []const u8) Error![]u8 {
+    if (sql.len > std.math.maxInt(c_int)) return error.SqliteFailed;
     var stmt_opt: ?*sqlite3_stmt = null;
     const prep_rc = c.sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt_opt, null);
     if (prep_rc != SQLITE_OK or stmt_opt == null) {
@@ -251,9 +263,25 @@ pub fn queryJson(pool: ?*Pool, io: Io, arena: Allocator, db_path: []const u8, sq
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
-test "in-process sqlite queryJson serializes types, escapes strings, and invalidates pool on rename" {
-    if (!enabled) return;
+/// Create a fixture database through the same statically linked SQLite library.
+pub fn seedTestDatabase(arena: Allocator, db_path: []const u8, sql: []const u8) !void {
+    if (!@import("builtin").is_test) @compileError("seedTestDatabase is test-only");
+    const path_z = try arena.dupeSentinel(u8, db_path, 0);
+    const sql_z = try arena.dupeSentinel(u8, sql, 0);
+    var db_opt: ?*sqlite3 = null;
+    const rc = c.sqlite3_open_v2(path_z, &db_opt, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, null);
+    defer if (db_opt) |db| {
+        _ = c.sqlite3_close_v2(db);
+    };
+    if (rc != SQLITE_OK or db_opt == null) return error.SqliteSeedFailed;
+    const db = db_opt.?;
+    if (c.sqlite3_exec(db, sql_z, null, null, null) != SQLITE_OK) {
+        std.debug.print("SQLite fixture seed failed: {s}\n", .{mem.span(c.sqlite3_errmsg(db))});
+        return error.SqliteSeedFailed;
+    }
+}
 
+test "in-process sqlite queryJson serializes types, escapes strings, and invalidates pool on rename" {
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -265,17 +293,8 @@ test "in-process sqlite queryJson serializes types, escapes strings, and invalid
     const db_path = try std.fmt.allocPrint(arena, "{s}/test.db", .{tmp_path});
     const new_db_path = try std.fmt.allocPrint(arena, "{s}/test.db.new", .{tmp_path});
 
-    const seed1 = try std.process.run(arena, io, .{
-        .argv = &.{
-            "sqlite3",
-            db_path,
-            "CREATE TABLE t (i INTEGER, f REAL, s TEXT, n TEXT);" ++
-                "INSERT INTO t VALUES (42, 1.5, 'hi \"q\"' || char(10) || '\\', NULL);",
-        },
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    });
-    try std.testing.expect(seed1.term.success());
+    try seedTestDatabase(arena, db_path, "CREATE TABLE t (i INTEGER, f REAL, s TEXT, n TEXT);" ++
+        "INSERT INTO t VALUES (42, 1.5, 'hi \"q\"' || char(10) || '\\', NULL);");
 
     var pool = Pool.init(std.testing.allocator);
     defer pool.deinit();
@@ -294,12 +313,7 @@ test "in-process sqlite queryJson serializes types, escapes strings, and invalid
     try std.testing.expectError(error.SqliteReadOnly, queryJson(&pool, io, arena, db_path, "INSERT INTO t VALUES (1, 1.0, 'x', NULL);"));
 
     // Atomic replacement changes inode and invalidates stale pooled handle.
-    const seed2 = try std.process.run(arena, io, .{
-        .argv = &.{ "sqlite3", new_db_path, "CREATE TABLE t (s TEXT); INSERT INTO t VALUES ('replaced');" },
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    });
-    try std.testing.expect(seed2.term.success());
+    try seedTestDatabase(arena, new_db_path, "CREATE TABLE t (s TEXT); INSERT INTO t VALUES ('replaced');");
     try Io.Dir.renameAbsolute(new_db_path, db_path, io);
 
     const j3 = try queryJson(&pool, io, arena, db_path, "SELECT s FROM t;");

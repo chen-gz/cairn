@@ -6,7 +6,7 @@ const Allocator = mem.Allocator;
 const mime = @import("mime.zig");
 pub const sqlite = @import("sqlite.zig");
 
-pub const max_sqlite_output: usize = 64 * 1024 * 1024; // 64 MiB
+pub const max_sqlite_output = sqlite.max_sqlite_output;
 pub const max_object_bytes: usize = 64 * 1024 * 1024; // 64 MiB
 pub const max_sync_output: usize = 16 * 1024 * 1024; // 16 MiB
 
@@ -24,6 +24,8 @@ pub const MailboxInfo = struct {
     total: usize,
     unread: usize,
 };
+
+pub const SyncMode = enum { full, queue_only, intents_only };
 
 pub const SearchScope = enum {
     mailbox,
@@ -86,6 +88,8 @@ pub const StoreError = error{
     SyncFailed,
     HimalayaFailed,
     SendConfigMissing,
+    StoreConfigMismatch,
+    SyncInProgress,
 };
 
 pub const SendEmailRequest = struct {
@@ -347,6 +351,34 @@ fn parseTomlStringValue(arena: Allocator, raw: []const u8) ?[]const u8 {
     return parsed.val;
 }
 
+fn accountConfigValue(arena: Allocator, toml: []const u8, account: []const u8, table: []const u8, key: []const u8) ?[]const u8 {
+    const section_suffix = std.fmt.allocPrint(arena, ".{s}]", .{table}) catch return null;
+    const dotted_key = std.fmt.allocPrint(arena, "{s}.{s}", .{ table, key }) catch return null;
+    var mode: enum { none, account_section, subtable } = .none;
+    var lines = mem.splitScalar(u8, toml, '\n');
+    while (lines.next()) |raw| {
+        const line = mem.trim(u8, stripTomlComment(raw), " \t\r");
+        if (line.len == 0) continue;
+        if (line[0] == '[') {
+            mode = .none;
+            if (isAccountsSection(arena, line, account)) {
+                mode = .account_section;
+            } else if (mem.endsWith(u8, line, section_suffix)) {
+                const parent = std.fmt.allocPrint(arena, "{s}]", .{line[0 .. line.len - section_suffix.len]}) catch return null;
+                if (isAccountsSection(arena, parent, account)) mode = .subtable;
+            }
+            continue;
+        }
+        if (mode == .none) continue;
+        const eq = mem.findScalar(u8, line, '=') orelse continue;
+        const lhs = mem.trim(u8, line[0..eq], " \t");
+        if (mem.eql(u8, lhs, if (mode == .subtable) key else dotted_key)) {
+            return parseTomlStringValue(arena, line[eq + 1 ..]);
+        }
+    }
+    return null;
+}
+
 fn needsRfc5322Quoting(s: []const u8) bool {
     for (s) |c| {
         switch (c) {
@@ -431,6 +463,16 @@ const not_dup_shadow_sql =
 
 const visible_item_sql = not_pending_removal_sql ++ " AND " ++ not_dup_shadow_sql;
 
+// Latest non-parked queued flags take precedence over the stored marks.
+const pending_flags_sql =
+    "(SELECT json_extract(q.payload, '$.flags') FROM queue q " ++
+    "WHERE q.collection = i.collection AND q.action = 'set-flags' AND q.error IS NULL " ++
+    "AND json_extract(q.payload, '$.seq') = i.seq " ++
+    "AND json_type(q.payload, '$.flags') = 'array' ORDER BY q.id DESC LIMIT 1)";
+const effective_unread_sql =
+    "coalesce((SELECT NOT EXISTS (SELECT 1 FROM json_each(p.flags) WHERE value = char(92) || 'Seen') " ++
+    "FROM (SELECT " ++ pending_flags_sql ++ " AS flags) p WHERE p.flags IS NOT NULL), (i.marks & 1) = 0)";
+
 /// SQL predicate hiding Gmail's redundant Important mailbox across accounts, mailboxes, and listings.
 const visible_collection_sql =
     "NOT (lower(coalesce(c.name, '')) = '[gmail]/important' OR (lower(coalesce(c.account, '')) = 'gmail' AND lower(coalesce(c.name, '')) = 'important'))";
@@ -445,10 +487,11 @@ pub const Store = struct {
     store_root: []const u8,
     default_account: ?[]const u8 = null,
     xdg_config_home: []const u8 = "",
+    home_dir: []const u8 = "",
     neverest_bin: []const u8 = "neverest",
     himalaya_bin: []const u8 = "himalaya",
-    sqlite_bin: []const u8 = "sqlite3",
     write_mutex: ?*Io.Mutex = null,
+    sync_running: ?*std.atomic.Value(bool) = null,
     db_pool: ?*sqlite.Pool = null,
 
     pub fn dbPath(self: Store, arena: Allocator) ![]u8 {
@@ -462,107 +505,13 @@ pub const Store = struct {
 
     fn queryJson(self: Store, arena: Allocator, sql: []const u8) ![]u8 {
         const db = try self.dbPath(arena);
-        if (sqlite.enabled) {
-            return sqlite.queryJson(self.db_pool, self.io, arena, db, sql) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    std.log.err("in-process sqlite3 failed: {s}", .{@errorName(err)});
-                    return StoreError.SqliteFailed;
-                },
-            };
-        }
-        const res = try std.process.run(arena, self.io, .{
-            .argv = &.{ self.sqlite_bin, "-cmd", ".timeout 5000", "-cmd", "PRAGMA query_only = ON;", "-json", db, sql },
-            .stdout_limit = .limited(max_sqlite_output),
-            .stderr_limit = .limited(1024 * 1024),
-            .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } },
-        });
-        if (!res.term.success()) {
-            std.log.err("sqlite3 failed: {s}", .{res.stderr});
-            return StoreError.SqliteFailed;
-        }
-        // sqlite3 -json prints empty stdout when a query returns zero rows.
-        const trimmed = mem.trim(u8, res.stdout, " \t\r\n");
-        if (trimmed.len == 0) return try arena.dupe(u8, "[]");
-        return res.stdout;
-    }
-
-    const PendingFlagRow = struct {
-        collection: []const u8,
-        account: []const u8 = "",
-        mailbox: []const u8 = "",
-        seq: ?u64 = null,
-        flags_json: ?[]const u8 = null,
-        base_marks: ?u8 = null,
-    };
-
-    const PendingFlagEntry = struct {
-        collection: []const u8,
-        account: []const u8,
-        mailbox: []const u8,
-        seq: u64,
-        flags: []const []const u8,
-        base_marks: ?u8,
-    };
-
-    const PendingFlagsMap = std.StringHashMapUnmanaged(PendingFlagEntry);
-
-    /// Reads pending (non-parked) `set-flags` actions from the Neverest `queue` table
-    /// in append order so the latest queued flag set wins across page reloads.
-    fn loadPendingFlags(self: Store, arena: Allocator) !PendingFlagsMap {
-        const sql =
-            \\SELECT q.collection AS collection,
-            \\       coalesce(c.account, '') AS account,
-            \\       coalesce(c.name, '') AS mailbox,
-            \\       json_extract(q.payload, '$.seq') AS seq,
-            \\       json_extract(q.payload, '$.flags') AS flags_json,
-            \\       i.marks AS base_marks
-            \\FROM queue q
-            \\LEFT JOIN collections c ON c.id = q.collection
-            \\LEFT JOIN items i ON i.collection = q.collection AND i.seq = json_extract(q.payload, '$.seq') AND i.deleted = 0
-            \\WHERE q.action = 'set-flags' AND q.error IS NULL
-            \\  AND json_extract(q.payload, '$.seq') IS NOT NULL
-            \\  AND json_extract(q.payload, '$.flags') IS NOT NULL
-            \\  AND NOT EXISTS (
-            \\    SELECT 1 FROM queue qr
-            \\    WHERE qr.error IS NULL
-            \\      AND qr.action IN ('move', 'remove')
-            \\      AND qr.collection = q.collection
-            \\      AND json_extract(qr.payload, '$.seq') = json_extract(q.payload, '$.seq')
-            \\  )
-            \\ORDER BY q.id ASC;
-        ;
-        const json = try self.queryJson(arena, sql);
-        const rows = std.json.parseFromSliceLeaky([]PendingFlagRow, arena, json, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-        }) catch |err| {
-            std.log.warn("failed to parse pending flags json: {s}", .{@errorName(err)});
-            return .empty;
+        return sqlite.queryJson(self.db_pool, self.io, arena, db, sql) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.log.err("in-process SQLite failed: {s}", .{@errorName(err)});
+                return StoreError.SqliteFailed;
+            },
         };
-        var map: PendingFlagsMap = .empty;
-        for (rows) |r| {
-            const seq = r.seq orelse continue;
-            const flags_json = r.flags_json orelse continue;
-            const parsed_flags = std.json.parseFromSliceLeaky([]const []const u8, arena, flags_json, .{
-                .allocate = .alloc_always,
-            }) catch continue;
-            const key = try std.fmt.allocPrint(arena, "{s}:{d}", .{ r.collection, seq });
-            try map.put(arena, key, .{
-                .collection = r.collection,
-                .account = r.account,
-                .mailbox = r.mailbox,
-                .seq = seq,
-                .flags = parsed_flags,
-                .base_marks = r.base_marks,
-            });
-        }
-        return map;
-    }
-
-    fn applyUnreadDelta(base_unread: usize, delta: i64) usize {
-        const signed: i64 = @as(i64, @intCast(base_unread)) + delta;
-        return if (signed <= 0) 0 else @intCast(signed);
     }
 
     const RawAccountRow = struct {
@@ -579,8 +528,8 @@ pub const Store = struct {
             \\       coalesce(sum((SELECT count(*) FROM items i WHERE i.collection = c.id AND i.deleted = 0 AND 
         ++ visible_item_sql ++
             \\)), 0) AS total,
-            \\       coalesce(sum((SELECT count(*) FROM items i WHERE i.collection = c.id AND i.deleted = 0 AND (i.marks & 1) = 0 AND 
-        ++ visible_item_sql ++
+            \\       coalesce(sum((SELECT count(*) FROM items i WHERE i.collection = c.id AND i.deleted = 0 AND
+        ++ " " ++ effective_unread_sql ++ " AND " ++ visible_item_sql ++
             \\)), 0) AS unread
             \\FROM collections c
             \\WHERE c.kind = 'message/rfc822' AND c.account IS NOT NULL AND 
@@ -594,39 +543,36 @@ pub const Store = struct {
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
         });
-        const pending = try self.loadPendingFlags(arena);
         const def = self.default_account orelse if (rows.len > 0) rows[0].account else "";
         const out = try arena.alloc(AccountInfo, rows.len);
         for (rows, 0..) |r, i| {
-            var delta: i64 = 0;
-            var pit = pending.valueIterator();
-            while (pit.next()) |entry| {
-                if (!mem.eql(u8, entry.account, r.account)) continue;
-                if (isHiddenMailbox(entry.mailbox, entry.account)) continue;
-                const bm = entry.base_marks orelse continue;
-                const was_seen = (bm & 1) != 0;
-                const now_seen = hasSeenFlag(entry.flags);
-                if (!was_seen and now_seen) delta -= 1 else if (was_seen and !now_seen) delta += 1;
-            }
             out[i] = .{
                 .name = r.account,
                 .mailboxes = r.mailboxes,
                 .total = r.total,
-                .unread = applyUnreadDelta(r.unread, delta),
+                .unread = r.unread,
                 .is_default = mem.eql(u8, r.account, def),
             };
         }
         return out;
     }
 
+    const AccountName = struct { account: []const u8 };
+
+    fn listAccountNames(self: Store, arena: Allocator) ![]AccountName {
+        const sql = "SELECT DISTINCT c.account AS account FROM collections c WHERE c.kind = 'message/rfc822' AND c.account IS NOT NULL AND " ++ visible_collection_sql ++ " ORDER BY c.account";
+        const json = try self.queryJson(arena, sql);
+        return std.json.parseFromSliceLeaky([]AccountName, arena, json, .{ .allocate = .alloc_always });
+    }
+
     pub fn resolveAccount(self: Store, arena: Allocator, maybe_name: ?[]const u8) ![]const u8 {
-        const accounts = try self.listAccounts(arena);
+        const accounts = try self.listAccountNames(arena);
         const target = maybe_name orelse self.default_account orelse {
             if (accounts.len == 0) return StoreError.AccountNotFound;
-            return accounts[0].name;
+            return accounts[0].account;
         };
         for (accounts) |a| {
-            if (mem.eql(u8, a.name, target)) return a.name;
+            if (mem.eql(u8, a.account, target)) return a.account;
         }
         return StoreError.AccountNotFound;
     }
@@ -649,34 +595,24 @@ pub const Store = struct {
             \\SELECT c.id AS id,
             \\       c.name AS name,
             \\       (SELECT count(*) FROM items i WHERE i.collection = c.id AND i.deleted = 0 AND {s}) AS total,
-            \\       (SELECT count(*) FROM items i WHERE i.collection = c.id AND i.deleted = 0 AND (i.marks & 1) = 0 AND {s}) AS unread
+            \\       (SELECT count(*) FROM items i WHERE i.collection = c.id AND i.deleted = 0 AND {s} AND {s}) AS unread
             \\FROM collections c
             \\WHERE c.kind = 'message/rfc822' AND c.account = {s} AND {s}
             \\ORDER BY c.name;
-            ,
-            .{ visible_item_sql, visible_item_sql, q_acc, visible_collection_sql },
+        ,
+            .{ visible_item_sql, effective_unread_sql, visible_item_sql, q_acc, visible_collection_sql },
         );
         const json = try self.queryJson(arena, sql);
         const rows = try std.json.parseFromSliceLeaky([]RawMailboxRow, arena, json, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
         });
-        const pending = try self.loadPendingFlags(arena);
         const out = try arena.alloc(MailboxInfo, rows.len);
         for (rows, 0..) |r, i| {
-            var delta: i64 = 0;
-            var pit = pending.valueIterator();
-            while (pit.next()) |entry| {
-                if (!mem.eql(u8, entry.collection, r.id)) continue;
-                const bm = entry.base_marks orelse continue;
-                const was_seen = (bm & 1) != 0;
-                const now_seen = hasSeenFlag(entry.flags);
-                if (!was_seen and now_seen) delta -= 1 else if (was_seen and !now_seen) delta += 1;
-            }
             out[i] = .{
                 .name = r.name,
                 .total = r.total,
-                .unread = applyUnreadDelta(r.unread, delta),
+                .unread = r.unread,
             };
         }
         return .{ .account = account, .mailboxes = out };
@@ -701,6 +637,7 @@ pub const Store = struct {
         attachment: i64 = 0,
         marks: u8 = 0,
         keywords: []const u8 = "",
+        pending_flags: ?[]const u8 = null,
     };
 
     pub fn listEmails(
@@ -764,7 +701,7 @@ pub const Store = struct {
                 \\       AND (sv.value LIKE {s} ESCAPE '\' OR coalesce(sv.name, '') LIKE {s} ESCAPE '\')
                 \\   )
                 \\ )
-                ,
+            ,
                 .{ pat, pat, pat, pat, pat, pat },
             );
             try where.appendSlice(arena, clause);
@@ -773,22 +710,14 @@ pub const Store = struct {
         const count_sql = try std.fmt.allocPrint(
             arena,
             \\SELECT count(*) AS total,
-            \\       coalesce(sum(CASE WHEN (i.marks & 1) = 0 THEN 1 ELSE 0 END), 0) AS unread
+            \\       coalesce(sum(CASE WHEN {s} THEN 1 ELSE 0 END), 0) AS unread
             \\FROM items i
             \\JOIN collections c ON c.id = i.collection
             \\LEFT JOIN summary s ON s.item = i.id
             \\WHERE {s};
-            ,
-            .{where.items},
+        ,
+            .{ effective_unread_sql, where.items },
         );
-        const count_json = try self.queryJson(arena, count_sql);
-        const count_rows = try std.json.parseFromSliceLeaky([]RawCountsRow, arena, count_json, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-        });
-        const total = if (count_rows.len > 0) count_rows[0].total else 0;
-        const unread = if (count_rows.len > 0) count_rows[0].unread else 0;
-
         const list_sql = try std.fmt.allocPrint(
             arena,
             \\SELECT i.seq AS id,
@@ -803,29 +732,36 @@ pub const Store = struct {
             \\       coalesce(s.size, o.size, 0) AS size,
             \\       coalesce(s.attachment, 0) AS attachment,
             \\       i.marks AS marks,
-            \\       i.keywords AS keywords
+            \\       i.keywords AS keywords,
+            \\       {s} AS pending_flags
             \\FROM items i
             \\JOIN collections c ON c.id = i.collection
             \\LEFT JOIN summary s ON s.item = i.id
             \\LEFT JOIN objects o ON o.id = i.object
             \\WHERE {s}
-            \\ORDER BY coalesce(s.date, '') DESC, i.seq DESC
+            \\ORDER BY coalesce(s.date, '') DESC, i.seq DESC, c.id
             \\LIMIT {d} OFFSET {d};
-            ,
-            .{ where.items, limit, offset },
+        ,
+            .{ pending_flags_sql, where.items, limit, offset },
         );
-        const list_json = try self.queryJson(arena, list_sql);
+        const results = try sqlite.queryPairJson(self.db_pool, self.io, arena, try self.dbPath(arena), count_sql, list_sql);
+        const count_json = results[0];
+        const count_rows = try std.json.parseFromSliceLeaky([]RawCountsRow, arena, count_json, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        });
+        const total = if (count_rows.len > 0) count_rows[0].total else 0;
+        const unread = if (count_rows.len > 0) count_rows[0].unread else 0;
+
+        const list_json = results[1];
         const rows = try std.json.parseFromSliceLeaky([]RawEmailRow, arena, list_json, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
         });
-        const pending = try self.loadPendingFlags(arena);
-
         const emails = try arena.alloc(EmailSummary, rows.len);
         for (rows, 0..) |r, idx| {
-            const pkey = try std.fmt.allocPrint(arena, "{s}:{d}", .{ r.collection_id, r.id });
-            const effective_flags = if (pending.get(pkey)) |entry|
-                entry.flags
+            const effective_flags = if (r.pending_flags) |flags|
+                try std.json.parseFromSliceLeaky([]const []const u8, arena, flags, .{ .allocate = .alloc_always })
             else
                 try decodeFlags(arena, r.marks, r.keywords);
             emails[idx] = .{
@@ -843,46 +779,13 @@ pub const Store = struct {
             };
         }
 
-        const target_col_id: ?[]const u8 = if (scope == .mailbox)
-            try self.resolveCollectionId(arena, account_label, mailbox)
-        else
-            null;
-
-        var unread_delta: i64 = 0;
-        if (clean_q == null) {
-            var pit = pending.valueIterator();
-            while (pit.next()) |entry| {
-                if (isHiddenMailbox(entry.mailbox, entry.account)) continue;
-                if (scope == .inboxes) {
-                    if (!std.ascii.eqlIgnoreCase(entry.mailbox, "INBOX")) continue;
-                } else {
-                    if (scope != .all and !mem.eql(u8, entry.account, account_label)) continue;
-                    if (target_col_id) |cid| {
-                        if (!mem.eql(u8, entry.collection, cid)) continue;
-                    }
-                }
-                const bm = entry.base_marks orelse continue;
-                const was_seen = (bm & 1) != 0;
-                const now_seen = hasSeenFlag(entry.flags);
-                if (!was_seen and now_seen) unread_delta -= 1 else if (was_seen and !now_seen) unread_delta += 1;
-            }
-        } else {
-            // In search mode, adjust unread count only for matching rows on the current page
-            // (exact when all matches fit on one page; avoids skewing with unrelated queued items).
-            for (rows, 0..) |r, idx| {
-                const base_seen = (r.marks & 1) != 0;
-                const eff_seen = hasSeenFlag(emails[idx].flags);
-                if (!base_seen and eff_seen) unread_delta -= 1 else if (base_seen and !eff_seen) unread_delta += 1;
-            }
-        }
-
         return .{
             .account = account_label,
             .mailbox = mailbox_label,
             .scope = @tagName(scope),
             .query = clean_q,
             .total = total,
-            .unread = applyUnreadDelta(unread, unread_delta),
+            .unread = unread,
             .offset = offset,
             .limit = limit,
             .emails = emails,
@@ -897,6 +800,7 @@ pub const Store = struct {
         marks: u8 = 0,
         keywords: []const u8 = "",
         hash: ?[]const u8 = null,
+        pending_flags: ?[]const u8 = null,
     };
 
     pub fn getEmail(
@@ -925,14 +829,15 @@ pub const Store = struct {
             \\       c.name AS mailbox,
             \\       i.marks AS marks,
             \\       i.keywords AS keywords,
-            \\       o.hash AS hash
+            \\       o.hash AS hash,
+            \\       {s} AS pending_flags
             \\FROM items i
             \\JOIN collections c ON c.id = i.collection
             \\LEFT JOIN objects o ON o.id = i.object
             \\WHERE c.kind = 'message/rfc822' AND i.seq = {d} AND i.deleted = 0 AND {s} AND {s} {s} {s}
             \\LIMIT 2;
-            ,
-            .{ seq, visible_collection_sql, not_dup_shadow_sql, account_clause, mailbox_clause },
+        ,
+            .{ pending_flags_sql, seq, visible_collection_sql, visible_item_sql, account_clause, mailbox_clause },
         );
         const json = try self.queryJson(arena, sql);
         const rows = try std.json.parseFromSliceLeaky([]RawObjectRow, arena, json, .{
@@ -950,10 +855,8 @@ pub const Store = struct {
             else => return err,
         };
         const parsed = try mime.parseEmail(arena, raw_bytes);
-        const pending = try self.loadPendingFlags(arena);
-        const pkey = try std.fmt.allocPrint(arena, "{s}:{d}", .{ row.collection_id, row.id });
-        const effective_flags = if (pending.get(pkey)) |entry|
-            entry.flags
+        const effective_flags = if (row.pending_flags) |flags|
+            try std.json.parseFromSliceLeaky([]const []const u8, arena, flags, .{ .allocate = .alloc_always })
         else
             try decodeFlags(arena, row.marks, row.keywords);
 
@@ -980,23 +883,75 @@ pub const Store = struct {
         exit_code: u8,
     };
 
-    pub fn sync(self: Store, arena: Allocator, account_name: ?[]const u8, queue_only: bool) ![]u8 {
+    fn configFile(self: Store, arena: Allocator, tool: []const u8) ![]const u8 {
+        if (self.xdg_config_home.len > 0) {
+            const path = try std.fmt.allocPrint(arena, "{s}/{s}/config.toml", .{ self.xdg_config_home, tool });
+            if (Io.Dir.cwd().statFile(self.io, path, .{})) |_| {
+                return path;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return StoreError.StoreConfigMismatch,
+            }
+        }
+        if (self.home_dir.len == 0) return StoreError.StoreConfigMismatch;
+        return std.fmt.allocPrint(arena, "{s}/.config/{s}/config.toml", .{ self.home_dir, tool });
+    }
+
+    fn validateStoreConfig(self: Store, arena: Allocator, config: []const u8, account: []const u8, tool: []const u8) !void {
+        const toml = Io.Dir.cwd().readFileAlloc(self.io, config, arena, .limited(1024 * 1024)) catch return StoreError.StoreConfigMismatch;
+        const is_neverest = mem.eql(u8, tool, "neverest");
+        const table = if (is_neverest) "store" else "pimdir";
+        const root = accountConfigValue(arena, toml, account, table, "root") orelse return StoreError.StoreConfigMismatch;
+        if (!is_neverest) {
+            const configured = accountConfigValue(arena, toml, account, table, "account") orelse return StoreError.StoreConfigMismatch;
+            if (!mem.eql(u8, configured, account)) return StoreError.StoreConfigMismatch;
+        }
+        const expanded = if (mem.startsWith(u8, root, "~/") and self.home_dir.len > 0)
+            try std.fmt.allocPrint(arena, "{s}/{s}", .{ self.home_dir, root[2..] })
+        else
+            root;
+        if (!std.fs.path.isAbsolute(expanded)) return StoreError.StoreConfigMismatch;
+        const actual = Io.Dir.cwd().realPathFileAlloc(self.io, expanded, arena) catch return StoreError.StoreConfigMismatch;
+        const expected = Io.Dir.cwd().realPathFileAlloc(self.io, self.store_root, arena) catch return StoreError.StoreConfigMismatch;
+        if (!mem.eql(u8, actual, expected)) return StoreError.StoreConfigMismatch;
+    }
+
+    pub fn sync(self: Store, arena: Allocator, account_name: ?[]const u8, mode: SyncMode) ![]u8 {
+        if (self.sync_running) |running| {
+            if (running.swap(true, .acq_rel)) return StoreError.SyncInProgress;
+        }
+        defer if (self.sync_running) |running| running.store(false, .release);
         if (self.write_mutex) |m| m.lockUncancelable(self.io);
         defer if (self.write_mutex) |m| m.unlock(self.io);
 
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.append(arena, self.neverest_bin);
         try argv.append(arena, "--json");
-        if (account_name) |acc| {
+        const config = try self.configFile(arena, "neverest");
+        const accounts = if (account_name) |acc| blk: {
             const resolved = try self.resolveAccount(arena, acc);
-            try argv.append(arena, "-a");
-            try argv.append(arena, resolved);
+            break :blk try arena.dupe([]const u8, &.{resolved});
+        } else blk: {
+            const rows = try self.listAccountNames(arena);
+            const names = try arena.alloc([]const u8, rows.len);
+            for (rows, 0..) |row, i| names[i] = row.account;
+            break :blk names;
+        };
+        if (accounts.len == 0) return StoreError.AccountNotFound;
+        for (accounts) |account| {
+            try self.validateStoreConfig(arena, config, account, "neverest");
+            try argv.appendSlice(arena, &.{ "-a", account });
         }
         try argv.append(arena, "sync");
-        if (queue_only) {
-            try argv.append(arena, "--queue-only");
+        switch (mode) {
+            // Full sync performs Neverest's automatic three-way merge.
+            // Unmergeable conflicts remain recorded by the engine.
+            .full => {},
+            .queue_only => try argv.append(arena, "--queue-only"),
+            .intents_only => try argv.append(arena, "--intents-only"),
         }
 
+        try argv.appendSlice(arena, &.{ "-c", config });
         const res = try std.process.run(arena, self.io, .{
             .argv = argv.items,
             .stdout_limit = .limited(max_sync_output),
@@ -1007,16 +962,7 @@ pub const Store = struct {
             .exited => |c| c,
             else => 255,
         };
-        // Neverest exits 0 (clean) or 3 (completed with parked item warnings).
-        if (exit_code != 0 and exit_code != 3) {
-            std.log.err("neverest sync failed (exit {d}): stderr={s} stdout={s}", .{ exit_code, res.stderr, res.stdout });
-            return StoreError.SyncFailed;
-        }
-        const trimmed = mem.trim(u8, res.stdout, " \t\r\n");
-        if (trimmed.len == 0) {
-            return std.fmt.allocPrint(arena, "{{\"exit_code\":{d},\"ok\":{}}}", .{ exit_code, exit_code == 0 });
-        }
-        return arena.dupe(u8, trimmed);
+        return @import("sync_result.zig").encode(arena, exit_code, res.stdout, res.stderr);
     }
 
     fn runHimalayaRaw(self: Store, arena: Allocator, account: []const u8, sub_args: []const []const u8) !CmdResult {
@@ -1025,6 +971,9 @@ pub const Store = struct {
         try argv.append(arena, "--json");
         try argv.append(arena, "-a");
         try argv.append(arena, account);
+        const config = try self.configFile(arena, "himalaya");
+        try self.validateStoreConfig(arena, config, account, "himalaya");
+        try argv.appendSlice(arena, &.{ "-c", config });
         try argv.appendSlice(arena, sub_args);
 
         const res = try std.process.run(arena, self.io, .{
@@ -1052,6 +1001,7 @@ pub const Store = struct {
 
     fn runHimalaya(self: Store, arena: Allocator, account: []const u8, sub_args: []const []const u8) ![]u8 {
         const res = try self.runHimalayaRaw(arena, account, sub_args);
+        if (res.exit_code != 0) return StoreError.HimalayaFailed;
         return res.stdout;
     }
 
@@ -1070,7 +1020,7 @@ pub const Store = struct {
             \\SELECT id FROM collections
             \\WHERE kind = 'message/rfc822' AND account = {s} AND (id = {s} OR name = {s})
             \\LIMIT 1;
-            ,
+        ,
             .{ q_acc, q_mb, q_mb },
         );
         const json = try self.queryJson(arena, sql);
@@ -1080,6 +1030,51 @@ pub const Store = struct {
         });
         if (rows.len > 0) return rows[0].id;
         return mailbox;
+    }
+
+    const SeenPeer = struct {
+        collection: []const u8,
+        seq: u64,
+        unread: u8,
+    };
+
+    /// Gmail exposes the same message under different IMAP UIDs in INBOX and
+    /// All Mail. Match the local message identity, never the mailbox's UID.
+    fn findGmailSeenPeer(self: Store, arena: Allocator, account: []const u8, collection: []const u8, id: u64) !?SeenPeer {
+        const sql = try std.fmt.allocPrint(
+            arena,
+            \\SELECT i.collection AS collection, i.seq AS seq, {s} AS unread
+            \\FROM items src
+            \\JOIN collections sc ON sc.id = src.collection
+            \\JOIN items i ON i.link_id = src.link_id AND i.collection != src.collection
+            \\JOIN collections c ON c.id = i.collection AND c.account = sc.account
+            \\WHERE src.collection = {s} AND src.seq = {d} AND src.deleted = 0
+            \\  AND sc.account = {s} AND sc.kind = 'message/rfc822' AND c.kind = sc.kind
+            \\  AND src.link_id IS NOT NULL AND src.link_id != ''
+            \\  AND (src.object IS NULL OR i.object IS NULL OR src.object = i.object)
+            \\  AND i.deleted = 0 AND {s}
+            \\  AND (
+            \\    (lower(sc.name) = 'inbox' AND (lower(c.name) = '[gmail]/all mail'
+            \\      OR (lower(sc.account) = 'gmail' AND lower(c.name) = 'all mail')))
+            \\    OR (lower(c.name) = 'inbox' AND (lower(sc.name) = '[gmail]/all mail'
+            \\      OR (lower(sc.account) = 'gmail' AND lower(sc.name) = 'all mail')))
+            \\  )
+            \\LIMIT 2;
+        ,
+            .{ effective_unread_sql, try sqlQuote(arena, collection), id, try sqlQuote(arena, account), visible_item_sql },
+        );
+        const json = try self.queryJson(arena, sql);
+        const peers = try std.json.parseFromSliceLeaky([]SeenPeer, arena, json, .{ .allocate = .alloc_always });
+        // Multiple candidates may be different messages with the same Message-ID.
+        return if (peers.len == 1) peers[0] else null;
+    }
+
+    fn queueFlagChange(self: Store, arena: Allocator, account: []const u8, collection: []const u8, id: u64, action: []const u8, flags: []const []const u8) !CmdResult {
+        var args: std.ArrayList([]const u8) = .empty;
+        try args.appendSlice(arena, &.{ "pimdir", "flag", action, "-m", collection });
+        for (flags) |flag| try args.appendSlice(arena, &.{ "-f", flag });
+        try args.append(arena, try std.fmt.allocPrint(arena, "{d}", .{id}));
+        return self.runHimalayaRaw(arena, account, args.items);
     }
 
     pub fn updateFlags(
@@ -1100,46 +1095,51 @@ pub const Store = struct {
         for (remove_flags) |f| try validateSafeArg(f);
         const col_id = try self.resolveCollectionId(arena, account, mailbox);
 
-        const id_str = try std.fmt.allocPrint(arena, "{d}", .{id});
         var add_out: []const u8 = "null";
         var rem_out: []const u8 = "null";
         var exit_code: u8 = 0;
+        var mirrored = false;
 
         if (add_flags.len > 0) {
-            var args: std.ArrayList([]const u8) = .empty;
-            try args.appendSlice(arena, &.{ "pimdir", "flag", "add", "-m", col_id });
-            for (add_flags) |f| {
-                try args.append(arena, "-f");
-                try args.append(arena, f);
-            }
-            try args.append(arena, id_str);
-            const r = try self.runHimalayaRaw(arena, account, args.items);
+            const r = try self.queueFlagChange(arena, account, col_id, id, "add", add_flags);
             add_out = r.stdout;
             if (r.exit_code != 0) exit_code = r.exit_code;
         }
 
         if (remove_flags.len > 0) {
-            var args: std.ArrayList([]const u8) = .empty;
-            try args.appendSlice(arena, &.{ "pimdir", "flag", "remove", "-m", col_id });
-            for (remove_flags) |f| {
-                try args.append(arena, "-f");
-                try args.append(arena, f);
-            }
-            try args.append(arena, id_str);
-            const r = try self.runHimalayaRaw(arena, account, args.items);
+            const r = try self.queueFlagChange(arena, account, col_id, id, "remove", remove_flags);
             rem_out = r.stdout;
             if (r.exit_code != 0) exit_code = r.exit_code;
         }
 
+        if (exit_code == 0 and (hasSeenFlag(add_flags) or hasSeenFlag(remove_flags))) {
+            const desired = !hasSeenFlag(remove_flags);
+            mirrored = self.mirrorGmailSeen(arena, account, col_id, id, desired) catch |err| blk: {
+                std.log.warn("Gmail read-state mirror failed: {s}", .{@errorName(err)});
+                exit_code = 3;
+                break :blk false;
+            };
+        }
+
         const acc_json = try std.json.Stringify.valueAlloc(arena, account, .{});
-        return std.fmt.allocPrint(arena, "{{\"ok\":{},\"exit_code\":{d},\"account\":{s},\"id\":{d},\"added\":{s},\"removed\":{s}}}", .{
+        return std.fmt.allocPrint(arena, "{{\"ok\":{},\"exit_code\":{d},\"account\":{s},\"id\":{d},\"added\":{s},\"removed\":{s},\"mirrored\":{}}}", .{
             exit_code == 0,
             exit_code,
             acc_json,
             id,
             add_out,
             rem_out,
+            mirrored,
         });
+    }
+
+    fn mirrorGmailSeen(self: Store, arena: Allocator, account: []const u8, collection: []const u8, id: u64, seen: bool) !bool {
+        const peer = (try self.findGmailSeenPeer(arena, account, collection, id)) orelse return false;
+        const peer_seen = peer.unread == 0;
+        if (peer_seen == seen) return false;
+        const result = try self.queueFlagChange(arena, account, peer.collection, peer.seq, if (seen) "add" else "remove", &.{"\\Seen"});
+        if (result.exit_code != 0) return StoreError.HimalayaFailed;
+        return true;
     }
 
     pub fn moveEmail(
@@ -1159,7 +1159,7 @@ pub const Store = struct {
         const from_id = try self.resolveCollectionId(arena, account, from_mailbox);
         const to_id = try self.resolveCollectionId(arena, account, to_mailbox);
         const id_str = try std.fmt.allocPrint(arena, "{d}", .{id});
-        return self.runHimalaya(arena, account, &.{ "message", "move", "-f", from_id, "-t", to_id, id_str });
+        return self.runHimalaya(arena, account, &.{ "-b", "pimdir", "message", "move", "-f", from_id, "-t", to_id, id_str });
     }
 
     pub fn deleteEmail(
@@ -1176,7 +1176,7 @@ pub const Store = struct {
         try validateSafeArg(mailbox);
         const col_id = try self.resolveCollectionId(arena, account, mailbox);
         const id_str = try std.fmt.allocPrint(arena, "{d}", .{id});
-        return self.runHimalaya(arena, account, &.{ "message", "delete", "-m", col_id, id_str });
+        return self.runHimalaya(arena, account, &.{ "-b", "pimdir", "message", "delete", "-m", col_id, id_str });
     }
 
     const QueueDetailRow = struct {
@@ -1310,7 +1310,7 @@ pub const Store = struct {
             \\  )
             \\ORDER BY i.changed DESC, i.seq DESC
             \\LIMIT 200;
-            ,
+        ,
             .{q_acc},
         );
         const json = self.queryJson(arena, sql) catch return arr;
@@ -1348,7 +1348,8 @@ pub const Store = struct {
 
     pub fn listQueue(self: Store, arena: Allocator, account_name: ?[]const u8) ![]u8 {
         const account = try self.resolveAccount(arena, account_name);
-        const raw = try self.runHimalaya(arena, account, &.{ "pimdir", "queue", "list" });
+        const result = try self.runHimalayaRaw(arena, account, &.{ "pimdir", "queue", "list" });
+        const raw = result.stdout;
 
         // Enrich rows with exact flag diffs / move targets / recipients and object availability from pimdir.db.
         const q_acc = try sqlQuote(arena, account);
@@ -1364,7 +1365,7 @@ pub const Store = struct {
             \\LEFT JOIN collections c ON c.id = q.collection
             \\WHERE c.account = {s}
             \\ORDER BY q.id ASC;
-            ,
+        ,
             .{q_acc},
         );
         const det_json = self.queryJson(arena, sql) catch return raw;
@@ -1416,7 +1417,7 @@ pub const Store = struct {
             \\LEFT JOIN objects o ON o.id = q.object
             \\WHERE q.id = {d} AND c.account = {s}
             \\LIMIT 1;
-            ,
+        ,
             .{ row_id, q_acc },
         );
         const json = try self.queryJson(arena, sql);
@@ -1461,7 +1462,7 @@ pub const Store = struct {
             \\  AND (lower(name) = 'drafts' OR lower(name) LIKE '%/drafts')
             \\ORDER BY CASE WHEN lower(name) = 'drafts' THEN 0 ELSE 1 END
             \\LIMIT 1;
-            ,
+        ,
             .{q_acc},
         );
         const json = try self.queryJson(arena, sql);
@@ -1609,10 +1610,12 @@ pub const Store = struct {
 
         const account = try self.resolveAccount(arena, account_name);
         const from = try self.readFromHeader(arena, home, account);
+        const config = try self.configFile(arena, "himalaya");
+        try self.validateStoreConfig(arena, config, account, "himalaya");
         const raw_msg = try buildRfc5322(arena, from, req);
         return self.runHimalayaWithStdin(
             arena,
-            &.{ self.himalaya_bin, "--json", "-a", account, "pimdir", "message", "send" },
+            &.{ self.himalaya_bin, "--json", "-a", account, "-c", config, "pimdir", "message", "send" },
             raw_msg,
             "send",
         );
@@ -1632,10 +1635,12 @@ pub const Store = struct {
         const account = try self.resolveAccount(arena, account_name);
         const drafts_col = try self.resolveDraftsCollectionId(arena, account);
         const from = try self.readFromHeader(arena, home, account);
+        const config = try self.configFile(arena, "himalaya");
+        try self.validateStoreConfig(arena, config, account, "himalaya");
         const raw_msg = try buildRfc5322Draft(arena, from, req);
         return self.runHimalayaWithStdin(
             arena,
-            &.{ self.himalaya_bin, "--json", "-a", account, "pimdir", "message", "add", "-m", drafts_col, "-f", "draft" },
+            &.{ self.himalaya_bin, "--json", "-a", account, "-c", config, "pimdir", "message", "add", "-m", drafts_col, "-f", "draft" },
             raw_msg,
             "save-draft",
         );
@@ -2045,7 +2050,7 @@ test "getEmail enforces not_dup_shadow_sql and maps missing object to BodyNotHyd
         arena,
         \\CREATE TABLE collections (id TEXT PRIMARY KEY, kind TEXT, account TEXT, name TEXT);
         \\CREATE TABLE objects (id INTEGER PRIMARY KEY, hash TEXT, size INTEGER);
-        \\CREATE TABLE items (id INTEGER PRIMARY KEY, collection TEXT, seq INTEGER, deleted INTEGER, marks INTEGER, keywords TEXT, object INTEGER, changed INTEGER, retained_by INTEGER);
+        \\CREATE TABLE items (id INTEGER PRIMARY KEY, collection TEXT, seq INTEGER, deleted INTEGER, marks INTEGER, keywords TEXT, object INTEGER, changed INTEGER, retained_by INTEGER, link_id TEXT);
         \\CREATE TABLE bindings (item INTEGER, handle TEXT, base_present INTEGER, base_marks INTEGER, base_flags_known INTEGER, base_keywords TEXT);
         \\CREATE TABLE summary (item INTEGER, uid TEXT, title TEXT, sender TEXT, sender_name TEXT, date TEXT, size INTEGER, attachment INTEGER);
         \\CREATE TABLE summary_value (item INTEGER, name TEXT, value TEXT);
@@ -2060,16 +2065,11 @@ test "getEmail enforces not_dup_shadow_sql and maps missing object to BodyNotHyd
         \\INSERT INTO bindings (item, handle, base_present, base_marks, base_flags_known, base_keywords) VALUES (2, char(1) || 'dup:10', 1, 0, 1, '');
         \\INSERT INTO summary (item, uid, title, sender, sender_name, date, size, attachment) VALUES (1, '<m1@ex>', 'Subj', 'a@ex', 'A', '2026-01-01T00:00:00Z', 128, 0);
         \\INSERT INTO queue (id, collection, action, payload, error) VALUES (1, 'work:custom:in', 'set-flags', '{{"seq":10,"flags":["\\Seen"]}}', NULL);
-        ,
+    ,
         .{ hash_missing, hash_dup },
     );
 
-    const sql_res = try std.process.run(arena, io, .{
-        .argv = &.{ "sqlite3", db_path, schema_and_seed },
-        .stdout_limit = .limited(64 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-    });
-    try std.testing.expect(sql_res.term.success());
+    try sqlite.seedTestDatabase(arena, db_path, schema_and_seed);
 
     const store: Store = .{
         .io = io,
@@ -2100,7 +2100,7 @@ test "Gmail Important mailbox is hidden across accounts, mailboxes, listEmails, 
     const schema_and_seed =
         \\CREATE TABLE collections (id TEXT PRIMARY KEY, kind TEXT, account TEXT, name TEXT);
         \\CREATE TABLE objects (id INTEGER PRIMARY KEY, hash TEXT, size INTEGER);
-        \\CREATE TABLE items (id INTEGER PRIMARY KEY, collection TEXT, seq INTEGER, deleted INTEGER, marks INTEGER, keywords TEXT, object INTEGER, changed INTEGER, retained_by INTEGER);
+        \\CREATE TABLE items (id INTEGER PRIMARY KEY, collection TEXT, seq INTEGER, deleted INTEGER, marks INTEGER, keywords TEXT, object INTEGER, changed INTEGER, retained_by INTEGER, link_id TEXT);
         \\CREATE TABLE bindings (item INTEGER, handle TEXT, base_present INTEGER, base_marks INTEGER, base_flags_known INTEGER, base_keywords TEXT);
         \\CREATE TABLE summary (item INTEGER, uid TEXT, title TEXT, sender TEXT, sender_name TEXT, date TEXT, size INTEGER, attachment INTEGER);
         \\CREATE TABLE summary_value (item INTEGER, name TEXT, value TEXT);
@@ -2122,12 +2122,7 @@ test "Gmail Important mailbox is hidden across accounts, mailboxes, listEmails, 
         \\INSERT INTO queue (id, collection, action, payload, error) VALUES (1, 'gmail/imap/[Gmail]/Important', 'set-flags', '{"seq":2,"flags":["\\Seen"]}', NULL);
     ;
 
-    const sql_res = try std.process.run(arena, io, .{
-        .argv = &.{ "sqlite3", db_path, schema_and_seed },
-        .stdout_limit = .limited(64 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-    });
-    try std.testing.expect(sql_res.term.success());
+    try sqlite.seedTestDatabase(arena, db_path, schema_and_seed);
 
     const store: Store = .{
         .io = io,

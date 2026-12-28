@@ -139,7 +139,7 @@
   });
   $("resetTokenBtn").addEventListener("click", () => {
     localStorage.removeItem("cairn_token");
-    state.token = "";
+    state.token = window.cairnDesktopToken || "";
     $("settingsModal").hidden = true;
     connectEventStream();
     setStatus("Saved API token cleared", "ok");
@@ -180,7 +180,7 @@
   }
 
   async function refreshLiveState() {
-    if (state.syncing) return;
+    if (state.syncing) { liveRefreshPending = true; return; }
     if (Date.now() < (state.ignoreEventsUntil || 0)) {
       scheduleLiveRefresh();
       return;
@@ -193,6 +193,7 @@
       liveRefreshPending = true;
       return;
     }
+    liveRefreshPending = false;
     liveRefreshing = true;
     try {
       const tasks = [
@@ -217,7 +218,7 @@
   }
 
   function scheduleLiveRefresh() {
-    if (state.syncing) return;
+    if (state.syncing) { liveRefreshPending = true; return; }
     const cooldownLeft = (state.ignoreEventsUntil || 0) - Date.now();
     const delay = Math.max(300, cooldownLeft > 0 ? cooldownLeft : 0);
     if (liveRefreshTimer) clearTimeout(liveRefreshTimer);

@@ -6,22 +6,6 @@ import WebKit
 private let defaultPort: UInt16 = 3579
 private let host = "127.0.0.1"
 
-private struct EmailListResponse: Decodable {
-    let total: Int
-    let unread: Int
-    let emails: [EmailSummary]
-}
-
-private struct EmailSummary: Decodable {
-    let id: UInt64
-    let account: String
-    let mailbox: String
-    let subject: String
-    let from: String
-    let from_name: String
-    let flags: [String]
-}
-
 private func formatAccountLabel(_ raw: String) -> String {
     switch raw.lowercased() {
     case "gmail": return "Gmail"
@@ -32,14 +16,15 @@ private func formatAccountLabel(_ raw: String) -> String {
 
 final class EmailNotificationMonitor: NSObject, URLSessionDataDelegate {
     private let baseURL: URL
+    private let token: String
     private let onUnreadCount: ((Int) -> Void)?
     private let onError: ((String) -> Void)?
     private var session: URLSession?
     private var streamTask: URLSessionDataTask?
     private var sseBuffer = ""
     private var pendingEventName = ""
-    private var knownKeys = Set<String>()
-    private var didSeedBaseline = false
+    private let tracker: InboxNotificationTracker
+    private var scan = InboxScan()
     private var stopped = false
     private var debounceWork: DispatchWorkItem?
     private var reconnectDelay: TimeInterval = 2.0
@@ -47,8 +32,10 @@ final class EmailNotificationMonitor: NSObject, URLSessionDataDelegate {
     private var checkAgain = false
     private let stateQueue = DispatchQueue(label: "com.cairn.desktop.notifications")
 
-    init(baseURL: URL, onUnreadCount: ((Int) -> Void)? = nil, onError: ((String) -> Void)? = nil) {
+    init(baseURL: URL, token: String, tracker: InboxNotificationTracker, onUnreadCount: ((Int) -> Void)? = nil, onError: ((String) -> Void)? = nil) {
         self.baseURL = baseURL
+        self.token = token
+        self.tracker = tracker
         self.onUnreadCount = onUnreadCount
         self.onError = onError
         super.init()
@@ -83,6 +70,7 @@ final class EmailNotificationMonitor: NSObject, URLSessionDataDelegate {
         let url = baseURL.appendingPathComponent("events")
         var req = URLRequest(url: url)
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         sseBuffer = ""
         pendingEventName = ""
         let task = session.dataTask(with: req)
@@ -116,62 +104,57 @@ final class EmailNotificationMonitor: NSObject, URLSessionDataDelegate {
             return
         }
         checking = true
-        guard var comps = URLComponents(url: baseURL.appendingPathComponent("emails"), resolvingAgainstBaseURL: false) else {
-            checking = false
-            return
+        scan = InboxScan()
+        fetchEmailPage(offset: 0)
+    }
+
+    private func finishCheck() {
+        checking = false
+        if checkAgain && !stopped {
+            checkAgain = false
+            scheduleCheck()
         }
+    }
+
+    private func fetchEmailPage(offset: Int) {
+        let limit = 200
+        var comps = URLComponents(url: baseURL.appendingPathComponent("emails"), resolvingAgainstBaseURL: false)!
         comps.queryItems = [
             URLQueryItem(name: "scope", value: "inboxes"),
-            URLQueryItem(name: "limit", value: "40"),
-            URLQueryItem(name: "offset", value: "0"),
+            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "offset", value: String(offset)),
         ]
-        guard let url = comps.url else {
-            checking = false
-            return
-        }
-        let task = URLSession.shared.dataTask(with: url) { [weak self] data, resp, err in
+        guard let url = comps.url else { finishCheck(); return }
+        var req = URLRequest(url: url, timeoutInterval: 30)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
             guard let self = self else { return }
             self.stateQueue.async {
-                defer {
-                    self.checking = false
-                    if self.checkAgain && !self.stopped {
-                        self.checkAgain = false
-                        self.scheduleCheck()
+                guard !self.stopped else { self.finishCheck(); return }
+                guard err == nil, let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                      let data = data, let parsed = try? JSONDecoder().decode(EmailListResponse.self, from: data) else {
+                    self.onError?(err?.localizedDescription ?? "Unable to refresh inbox notifications")
+                    self.finishCheck()
+                    return
+                }
+                switch self.scan.append(parsed, offset: offset) {
+                case .next(let next):
+                    self.fetchEmailPage(offset: next)
+                    return
+                case .retry:
+                    self.checkAgain = true
+                case .complete:
+                    let count = self.scan.unread
+                    DispatchQueue.main.async {
+                        NSApp.dockTile.badgeLabel = count > 0 ? String(count) : nil
+                        self.onUnreadCount?(count)
                     }
+                    let newUnread = self.tracker.update(self.scan.emails)
+                    if !newUnread.isEmpty { self.deliverNotifications(for: newUnread) }
                 }
-                guard !self.stopped else { return }
-                if let err = err {
-                    self.onError?(err.localizedDescription)
-                    return
-                }
-                guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let data = data else {
-                    return
-                }
-                guard let parsed = try? JSONDecoder().decode(EmailListResponse.self, from: data) else {
-                    return
-                }
-                let unreadCount = parsed.unread
-                DispatchQueue.main.async {
-                    NSApp.dockTile.badgeLabel = unreadCount > 0 ? String(unreadCount) : nil
-                    self.onUnreadCount?(unreadCount)
-                }
-
-                var newUnread: [EmailSummary] = []
-                for m in parsed.emails {
-                    let key = "\(m.account):\(m.mailbox):\(m.id)"
-                    let isNew = self.knownKeys.insert(key).inserted
-                    if self.didSeedBaseline && isNew && !m.flags.contains("\\Seen") {
-                        newUnread.append(m)
-                    }
-                }
-                self.didSeedBaseline = true
-
-                if !newUnread.isEmpty {
-                    self.deliverNotifications(for: newUnread)
-                }
+                self.finishCheck()
             }
-        }
-        task.resume()
+        }.resume()
     }
 
     private func deliverNotifications(for emails: [EmailSummary]) {
@@ -215,7 +198,10 @@ final class EmailNotificationMonitor: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         if let http = response as? HTTPURLResponse, http.statusCode == 200 {
-            stateQueue.async { self.reconnectDelay = 2.0 }
+            stateQueue.async {
+                self.reconnectDelay = 2.0
+                self.scheduleCheck()
+            }
             completionHandler(.allow)
         } else {
             completionHandler(.cancel)
@@ -268,11 +254,25 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
     private var window: NSWindow!
     private var webView: WKWebView!
     private var serverProcess: Process?
+    private var serverToken = ""
+    private var allowedHosts: String {
+        UserDefaults.standard.string(forKey: "HTTPAllowedHosts")
+            ?? ProcessInfo.processInfo.environment["HTTP_ALLOWED_HOSTS"]
+            ?? ""
+    }
+    private var terminating = false
+    private var restartAttempts = 0
+    private var serverLog: URL?
+    private var serverTemporaryDirectory: URL?
     private var serverOrigin: URL!
     private var serverPort: UInt16 = defaultPort
     private var notificationMonitor: EmailNotificationMonitor?
+    private let notificationTracker = InboxNotificationTracker()
     private var pendingOpenEmail: [String: Any]?
     private var webViewLoaded = false
+    private var emailFrameFocused = false
+    private var frameKeyMonitor: Any?
+    private var replayingFrameKey = false
     private var statusItem: NSStatusItem?
     private var statusSummaryItem: NSMenuItem?
     private var statusSyncItem: NSMenuItem?
@@ -296,9 +296,18 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        do {
+            serverToken = try loadOrCreateAPIToken()
+        } catch {
+            setupMenus()
+            setupWindow()
+            showLoadingMessage("Could not load the API token: \(error.localizedDescription)")
+            return
+        }
         setupNotifications()
         setupMenus()
         setupWindow()
+        installFrameKeyMonitor()
         applyMenuBarVisibility()
         bootServerAndLoad()
     }
@@ -316,6 +325,10 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        terminating = true
+        if let monitor = frameKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
         notificationMonitor?.stop()
         notificationMonitor = nil
         if let proc = serverProcess, proc.isRunning {
@@ -326,7 +339,11 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             }
             if proc.isRunning {
                 kill(proc.processIdentifier, SIGKILL)
+                proc.waitUntilExit()
             }
+        }
+        if let directory = serverTemporaryDirectory {
+            try? FileManager.default.removeItem(at: directory)
         }
     }
 
@@ -349,6 +366,7 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             forMainFrameOnly: true
         )
         ucc.addUserScript(script)
+        ucc.addUserScript(WKUserScript(source: "if (location.hostname === '127.0.0.1') window.cairnDesktopToken = '\(serverToken)';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
 
         webView = QuietWKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
@@ -375,6 +393,59 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    private func installFrameKeyMonitor() {
+        frameKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            guard let self = self,
+                  self.emailFrameFocused, !self.replayingFrameKey,
+                  event.window === self.window,
+                  self.window.isKeyWindow,
+                  let responder = self.window.firstResponder as? NSView,
+                  responder === self.webView || responder.isDescendant(of: self.webView)
+            else { return event }
+
+            let modifiers = event.modifierFlags
+            let characters = event.charactersIgnoringModifiers ?? ""
+            // Leave native editing and system shortcuts (including Cmd+C) to WebKit.
+            if modifiers.contains(.option) { return event }
+            if modifiers.contains(.command) && characters.lowercased() != "k" { return event }
+            if modifiers.contains(.control) && !["h", "l", "k"].contains(characters.lowercased()) { return event }
+
+            let specialKeys: [UInt16: String] = [
+                36: "Enter", 53: "Escape", 125: "ArrowDown", 126: "ArrowUp"
+            ]
+            let key = specialKeys[event.keyCode] ?? characters
+            guard !key.isEmpty else { return event }
+            let code: String
+            if specialKeys[event.keyCode] != nil {
+                code = key
+            } else if key.count == 1, key.lowercased().range(of: "^[a-z]$", options: .regularExpression) != nil {
+                code = "Key" + key.uppercased()
+            } else {
+                code = ""
+            }
+            let detail: [String: Any] = [
+                "type": event.type == .keyDown ? "keydown" : "keyup",
+                "key": key, "code": code,
+                "metaKey": modifiers.contains(.command),
+                "ctrlKey": modifiers.contains(.control),
+                "shiftKey": modifiers.contains(.shift),
+                "altKey": false,
+                "repeat": event.type == .keyDown && event.isARepeat
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: detail),
+                  let json = String(data: data, encoding: .utf8) else { return event }
+
+            self.webView.evaluateJavaScript("window.__cairnHandleEmailFrameKey?.(\(json)) ?? false") { [weak self] result, _ in
+                guard let self = self, (result as? Bool) != true, self.window.isKeyWindow else { return }
+                // Replay only keys which the main page did not consume.
+                self.replayingFrameKey = true
+                NSApp.sendEvent(event)
+                self.replayingFrameKey = false
+            }
+            return nil
+        }
+    }
+
     private func setupMenus() {
         let mainMenu = NSMenu()
 
@@ -387,6 +458,8 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         menuBarToggle.state = showMenuBarIcon ? .on : .off
         appMenuToggleItem = menuBarToggle
         appMenu.addItem(withTitle: "Send Test Notification", action: #selector(sendTestNotification), keyEquivalent: "")
+        appMenu.addItem(withTitle: "Remote Access…", action: #selector(configureRemoteAccess), keyEquivalent: "")
+        appMenu.addItem(withTitle: "Copy API Token", action: #selector(copyAPIToken), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Cairn", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -532,11 +605,19 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         statusSyncItem?.isEnabled = false
         var req = URLRequest(url: origin.appendingPathComponent("sync"))
         req.httpMethod = "POST"
-        let task = URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+        req.setValue("Bearer \(serverToken)", forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = 130
+        let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.syncingFromMenu = false
-                self.statusSyncItem?.title = "Sync Now"
+                let result = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let success = error == nil && (response as? HTTPURLResponse)?.statusCode == 200 && result?["ok"] as? Bool == true
+                let detail = result?["message"] as? String ?? result?["error"] as? String ?? error?.localizedDescription
+                let partial = result?["status"] as? String == "partial"
+                self.statusSyncItem?.title = success ? "Sync Now" : (partial ? "Sync Now — Review Issues" : "Sync Incomplete — Retry")
+                self.statusSyncItem?.toolTip = detail
+                if !success { NSLog("Cairn sync incomplete: %@", error?.localizedDescription ?? (result?["status"] as? String ?? "request failed")) }
                 self.statusSyncItem?.isEnabled = true
             }
         }
@@ -547,13 +628,47 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "cairnApp",
+              message.frameInfo.isMainFrame,
               let body = message.body as? [String: Any],
               let action = body["action"] as? String else { return }
         if action == "setMenuBarIcon", let enabled = body["enabled"] as? Bool {
             DispatchQueue.main.async {
                 self.showMenuBarIcon = enabled
             }
+        } else if action == "emailFrameFocus", let focused = body["focused"] as? Bool {
+            emailFrameFocused = focused
         }
+    }
+
+    @objc private func configureRemoteAccess() {
+        let alert = NSAlert()
+        alert.messageText = "Remote Access"
+        alert.informativeText = "Enter the trusted reverse-proxy hostnames, separated by commas. Use Copy API Token for sign-in from a browser. Changes take effect after restarting Cairn."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 370, height: 24))
+        field.placeholderString = "mail.example.com"
+        field.stringValue = allowedHosts
+        alert.accessoryView = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard let hosts = normalizeRemoteHosts(field.stringValue) else {
+            let error = NSAlert()
+            error.messageText = "Invalid hostnames"
+            error.informativeText = "Enter hostnames or hostname:port values separated by commas."
+            error.runModal()
+            return
+        }
+        UserDefaults.standard.set(hosts, forKey: "HTTPAllowedHosts")
+        let saved = NSAlert()
+        saved.messageText = "Remote Access Saved"
+        saved.informativeText = "Restart Cairn to apply the updated hostnames."
+        saved.runModal()
+    }
+
+    @objc private func copyAPIToken() {
+        guard !serverToken.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(serverToken, forType: .string)
     }
 
     @objc private func sendTestNotification() {
@@ -596,13 +711,14 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
     }
 
     private func showLoadingMessage(_ message: String) {
+        let safeMessage = message.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
         let html = """
         <!doctype html><html><head><meta charset="utf-8"><style>
           html,body{margin:0;height:100%;display:flex;align-items:center;justify-content:center;
           font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:14px;color:#6b7280;
           background:#f6f7f9;}
           @media(prefers-color-scheme:dark){html,body{background:#0f1115;color:#939aa8;}}
-        </style></head><body><div>\(message)</div></body></html>
+        </style></head><body><div>\(safeMessage)</div></body></html>
         """
         webView.loadHTMLString(html, baseURL: nil)
     }
@@ -613,9 +729,10 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         req.httpMethod = "GET"
         let sem = DispatchSemaphore(value: 0)
         var ok = false
-        let task = URLSession.shared.dataTask(with: req) { _, resp, err in
-            if err == nil, let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                ok = true
+        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+            if err == nil, let http = resp as? HTTPURLResponse, http.statusCode == 200,
+               let data = data, let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                ok = isCompatibleCairnHealth(value)
             }
             sem.signal()
         }
@@ -681,28 +798,22 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         notificationMonitor?.stop()
         let monitor = EmailNotificationMonitor(
             baseURL: serverOrigin,
+            token: serverToken,
+            tracker: notificationTracker,
             onUnreadCount: { [weak self] count in
                 self?.updateMenuBarBadge(count)
-            }
+            },
+            onError: { NSLog("Cairn notifications: %@", $0) }
         )
         notificationMonitor = monitor
         monitor.start()
     }
 
     private func bootServerAndLoad() {
+        webViewLoaded = false
         showLoadingMessage("Starting Cairn...")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-
-            if self.isCairnHealthy(port: defaultPort) {
-                self.serverPort = defaultPort
-                self.serverOrigin = URL(string: "http://\(host):\(defaultPort)")!
-                DispatchQueue.main.async {
-                    self.startNotificationMonitor()
-                    self.webView.load(URLRequest(url: self.serverOrigin))
-                }
-                return
-            }
 
             guard let binURL = self.locateServerBinary() else {
                 DispatchQueue.main.async {
@@ -712,20 +823,43 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             }
 
             let port: UInt16 = self.isPortOpen(defaultPort) ? self.findAvailablePort() : defaultPort
-            self.serverPort = port
-            self.serverOrigin = URL(string: "http://\(host):\(port)")!
 
             let proc = Process()
             proc.executableURL = binURL
             proc.arguments = ["--host", host, "--port", String(port)]
             proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
+            proc.standardError = FileHandle.standardError
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cairn-server-\(UUID().uuidString)", isDirectory: true)
+            let log = directory.appendingPathComponent("server.log")
             do {
-                try proc.run()
-                self.serverProcess = proc
+                try FileManager.default.createDirectory(
+                    at: directory, withIntermediateDirectories: false,
+                    attributes: [.posixPermissions: 0o700])
+                FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
+                proc.standardError = try FileHandle(forWritingTo: log)
+                var environment = ProcessInfo.processInfo.environment
+                environment["TMPDIR"] = directory.path
+                environment["API_TOKEN"] = self.serverToken
+                environment["HTTP_ALLOWED_HOSTS"] = self.allowedHosts
+                proc.environment = environment
+                // Publish ownership before launching so quit and termination handling see the process.
+                try DispatchQueue.main.sync {
+                    guard !self.terminating else { throw CocoaError(.userCancelled) }
+                    self.serverPort = port
+                    self.serverOrigin = URL(string: "http://\(host):\(port)")!
+                    self.serverTemporaryDirectory = directory
+                    self.serverLog = log
+                    self.serverProcess = proc
+                    proc.terminationHandler = { [weak self] process in
+                        DispatchQueue.main.async { self?.backendTerminated(process) }
+                    }
+                    try proc.run()
+                }
             } catch {
                 DispatchQueue.main.async {
-                    self.showLoadingMessage("Failed to start cairn-server: \(error.localizedDescription)")
+                    if self.serverProcess === proc { self.serverProcess = nil }
+                    if !self.terminating { self.showLoadingMessage("Failed to start cairn-server: \(error.localizedDescription)") }
                 }
                 return
             }
@@ -734,14 +868,18 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             while Date() < deadline {
                 if !proc.isRunning {
                     DispatchQueue.main.async {
-                        self.showLoadingMessage("cairn-server exited unexpectedly (code \(proc.terminationStatus)).")
+                        NSLog("cairn-server exited during startup (code %d)", proc.terminationStatus)
                     }
                     return
                 }
                 if self.isCairnHealthy(port: port, timeout: 0.25) {
-                    DispatchQueue.main.async {
+                    DispatchQueue.main.async { [self] in
+                        guard !self.terminating, self.serverProcess === proc, proc.isRunning else { return }
                         self.startNotificationMonitor()
                         self.webView.load(URLRequest(url: self.serverOrigin))
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+                            if self?.serverProcess === proc, proc.isRunning { self?.restartAttempts = 0 }
+                        }
                     }
                     return
                 }
@@ -749,8 +887,34 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             }
 
             DispatchQueue.main.async {
+                guard self.serverProcess === proc, !self.terminating else { return }
+                if proc.isRunning { proc.terminate() }
                 self.showLoadingMessage("Timed out waiting for cairn-server on \(host):\(port).")
             }
+        }
+    }
+
+    private func backendTerminated(_ process: Process) {
+        guard !terminating, process === serverProcess else { return }
+        notificationMonitor?.stop()
+        notificationMonitor = nil
+        if let log = serverLog { NSLog("Cairn backend log: %@", log.path) }
+        serverProcess = nil
+        if let directory = serverTemporaryDirectory {
+            // Preserve the log and release the extracted CLI binaries after a crash.
+            if let entries = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                for entry in entries where entry != serverLog { try? FileManager.default.removeItem(at: entry) }
+            }
+            NSLog("Cairn backend exited (%d), diagnostics: %@", process.terminationStatus, directory.path)
+        }
+        guard restartAttempts < 3 else {
+            showLoadingMessage("Cairn backend stopped repeatedly. Restart the app. See Console for diagnostics.")
+            return
+        }
+        restartAttempts += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(restartAttempts)) { [weak self] in
+            guard let self = self, !self.terminating, self.serverProcess == nil else { return }
+            self.bootServerAndLoad()
         }
     }
 
@@ -798,6 +962,7 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let url = webView.url, isLocalURL(url) else { return }
         webViewLoaded = true
         if let detail = pendingOpenEmail {
             pendingOpenEmail = nil
@@ -864,8 +1029,13 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
     }
 }
 
-let app = NSApplication.shared
-let delegate = CairnAppDelegate()
-app.setActivationPolicy(.regular)
-app.delegate = delegate
-app.run()
+@main
+struct CairnApplication {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = CairnAppDelegate()
+        app.setActivationPolicy(.regular)
+        app.delegate = delegate
+        app.run()
+    }
+}

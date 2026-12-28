@@ -1,6 +1,6 @@
   const PAGE_SIZE = 30;
   const state = {
-    token: localStorage.getItem("cairn_token") || "",
+    token: window.cairnDesktopToken || localStorage.getItem("cairn_token") || "",
     accounts: [],
     account: null,
     mailboxes: [],
@@ -15,6 +15,11 @@
     selectedAccount: null,
     selectedMailbox: null,
     currentEmail: null,
+    readerReqSeq: 0,
+    accountsReqSeq: 0,
+    queueReqSeq: 0,
+    inboxCountsReqSeq: 0,
+    composeBusy: false,
     viewMode: "html",
     allowRemoteImages: true,
     darkEmailMode: true,
@@ -123,6 +128,7 @@
     if (usedToken) headers["Authorization"] = "Bearer " + usedToken;
     const res = await fetch(path, Object.assign({}, opts, { headers }));
     if (res.status === 401) {
+      if (window.cairnDesktopToken) throw new Error("Desktop backend authorization failed");
       if (state.token && state.token !== usedToken) {
         return api(path, opts);
       }
@@ -134,9 +140,13 @@
     }
     const text = await res.text();
     let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch {}
+    try { data = text ? JSON.parse(text) : null; } catch {
+      if (res.ok) throw new Error("Invalid API response");
+    }
     if (!res.ok) {
-      throw new Error((data && data.error) || ("HTTP " + res.status));
+      const error = new Error((data && data.error) || ("HTTP " + res.status));
+      error.status = res.status;
+      throw error;
     }
     return data;
   }

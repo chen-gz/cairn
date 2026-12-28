@@ -16,11 +16,6 @@ pub fn build(b: *std.Build) void {
     // between debug, safe, fast, and small. Here we do not
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
-    const use_libsqlite3 = b.option(
-        bool,
-        "libsqlite3",
-        "Link system libsqlite3 for in-process read-only SQLite queries (default: true for native targets)",
-    ) orelse target.query.isNative();
     const use_iconv = b.option(
         bool,
         "iconv",
@@ -28,7 +23,6 @@ pub fn build(b: *std.Build) void {
     ) orelse target.query.isNative();
 
     const build_options = b.addOptions();
-    build_options.addOption(bool, "use_libsqlite3", use_libsqlite3);
     build_options.addOption(bool, "use_iconv", use_iconv);
     // It's also possible to define more custom flags to toggle optional features
     // of this build script using `b.option()`. All defined flags (including
@@ -58,10 +52,19 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = build_options.createModule() },
         },
     });
-    if (use_libsqlite3) {
-        mod.link_libc = true;
-        mod.linkSystemLibrary("sqlite3", .{});
-    }
+    const prepare_sqlite = b.addSystemCommand(&.{"bash"});
+    prepare_sqlite.addFileArg(b.path("tools/prepare_sqlite.sh"));
+    mod.addCSourceFile(.{
+        .file = prepare_sqlite.addOutputFileArg("sqlite3.c"),
+        .flags = &.{
+            "-O2",
+            "-DSQLITE_THREADSAFE=1",
+            "-DSQLITE_OMIT_LOAD_EXTENSION",
+            "-DSQLITE_ENABLE_FTS5",
+        },
+    });
+    mod.link_libc = true;
+    if (target.result.os.tag == .linux) mod.linkSystemLibrary("m", .{});
     if (use_iconv) {
         mod.link_libc = true;
         if (target.result.os.tag.isDarwin()) {
@@ -109,6 +112,20 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "cairn", .module = mod },
             },
         }),
+    });
+
+    const embedded_neverest = b.option([]const u8, "embedded-neverest", "Override the pinned Neverest executable");
+    const embedded_himalaya = b.option([]const u8, "embedded-himalaya", "Override the pinned Himalaya executable");
+
+    const platform = b.fmt("{s}-{s}", .{
+        @tagName(target.result.cpu.arch),
+        if (target.result.os.tag.isDarwin()) "darwin" else @tagName(target.result.os.tag),
+    });
+    exe.root_module.addAnonymousImport("embedded_neverest", .{
+        .root_source_file = prepareEmbeddedCli(b, "neverest", platform, embedded_neverest),
+    });
+    exe.root_module.addAnonymousImport("embedded_himalaya", .{
+        .root_source_file = prepareEmbeddedCli(b, "himalaya", platform, embedded_himalaya),
     });
 
     // This declares intent for the executable to be installed into the
@@ -179,4 +196,13 @@ pub fn build(b: *std.Build) void {
     //
     // Lastly, the Zig build system is relatively simple and self-contained,
     // and reading its source code will allow you to master it.
+}
+
+fn prepareEmbeddedCli(b: *std.Build, name: []const u8, platform: []const u8, source: ?[]const u8) std.Build.LazyPath {
+    const prepare = b.addSystemCommand(&.{"bash"});
+    prepare.addFileArg(b.path("tools/prepare_embedded_cli.sh"));
+    prepare.addArgs(&.{ name, platform });
+    const output = prepare.addOutputFileArg(name);
+    if (source) |path| prepare.addFileArg(.{ .cwd_relative = path });
+    return output;
 }

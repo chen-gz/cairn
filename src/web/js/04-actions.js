@@ -13,6 +13,34 @@
     );
   }
 
+  async function refreshCurrentEmail() {
+    const current = state.currentEmail;
+    if (!current) return;
+    const seq = ++state.readerReqSeq;
+    const stillSelected = () => seq === state.readerReqSeq && isCurrentEmail(current);
+    const mailbox = encodeURIComponent(current.mailbox);
+    try {
+      const refreshed = await api(`/accounts/${encodeURIComponent(current.account)}/emails/${current.id}?mailbox=${mailbox}`);
+      if (stillSelected() && pendingFlagWrites === 0 && !sameFlags(refreshed.flags, state.currentEmail.flags)) {
+        state.currentEmail = refreshed;
+        renderReader();
+      }
+    } catch (err) {
+      // A missing body or a failed request does not establish that the item is gone.
+      if (!stillSelected() || err.status !== 404 || err.message !== "email not found") return;
+      cancelAutoRead();
+      clearDeleteArm();
+      state.selectedId = null;
+      state.selectedAccount = null;
+      state.selectedMailbox = null;
+      state.currentEmail = null;
+      setMobileReading(false);
+      renderEmailList();
+      renderReader();
+      setStatus("Message was moved or deleted from this mailbox.");
+    }
+  }
+
   async function cancelQueueRow(row, accountName) {
     const acc = accountName || state.account;
     try {
@@ -64,15 +92,31 @@
 
     pendingFlagWrites += 1;
     try {
-      await enqueueWrite(() =>
+      const result = await enqueueWrite(() =>
         api(`/accounts/${encodeURIComponent(m.account)}/emails/${m.id}/flags`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ mailbox: m.mailbox, add: add ? [flag] : [], remove: add ? [] : [flag] }),
         })
       );
-      await loadQueue();
-      setStatus(`Queued ${add ? "+" : "-"}${flag} (click Sync to push)`, "ok");
+      if (result?.mirrored || result?.ok === false) {
+        await Promise.allSettled([
+          loadQueue(), loadAccounts(), loadMailboxes(),
+          loadEmails({ silent: true }), refreshUnifiedInboxCounts(),
+        ]);
+      } else {
+        await loadQueue();
+      }
+      if (result?.ok === false) {
+        const actual = state.emails.find((e) => e.id === m.id && e.account === m.account && e.mailbox === m.mailbox);
+        if (actual && isCurrentEmail(m)) {
+          state.currentEmail.flags = (actual.flags || []).slice();
+          syncReaderFlagsInPlace(state.currentEmail);
+        }
+        setStatus("Flag update incomplete; check Queue", "err");
+      } else {
+        setStatus(`Queued ${add ? "+" : "-"}${flag} (click Sync to push)`, "ok");
+      }
     } catch (err) {
       m.flags = prevFlags;
       const r = state.emails.find((e) => e.id === m.id && e.account === m.account && e.mailbox === m.mailbox);
@@ -88,7 +132,6 @@
   }
 
   function removeEmailFromView(m) {
-    cancelAutoRead();
     const idx = state.emails.findIndex(
       (e) => e.id === m.id && e.account === m.account && e.mailbox === m.mailbox
     );
@@ -98,6 +141,8 @@
     }
 
     const wasSelected = state.selectedId === m.id && state.selectedAccount === m.account && state.selectedMailbox === m.mailbox;
+    if (!wasSelected) { renderEmailList(); return; }
+    cancelAutoRead();
     if (isMobileViewport() && !state.mobileReading) {
       if (wasSelected) {
         state.selectedId = null;
@@ -215,7 +260,11 @@
     return "Archive";
   }
 
+  const pendingMessageActions = new Set();
+
   async function archiveCurrentEmail(m) {
+    const key = JSON.stringify([m.account, m.mailbox, m.id]);
+    if (pendingMessageActions.has(key)) return;
     const targetMailbox = getArchiveMailbox(m.account);
     if (!targetMailbox || m.mailbox === targetMailbox) {
       setStatus("Already in Archive");
@@ -223,12 +272,13 @@
     }
     clearDeleteArm();
     cancelAutoRead();
+    pendingMessageActions.add(key);
     try {
-      await api(`/accounts/${encodeURIComponent(m.account)}/emails/${m.id}/move`, {
+      await enqueueWrite(() => api(`/accounts/${encodeURIComponent(m.account)}/emails/${m.id}/move`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ from: m.mailbox, to: targetMailbox }),
-      });
+      }));
       if ((!state.searchQuery && state.unifiedInbox) || state.searchScope === "mailbox" || state.searchQuery.length === 0) {
         removeEmailFromView(m);
       }
@@ -250,7 +300,7 @@
       setStatus(`Queued archive to ${targetLabel} (u to undo, Sync to push)`, "ok");
     } catch (err) {
       setStatus("Archive failed: " + err.message, "err");
-    }
+    } finally { pendingMessageActions.delete(key); }
   }
 
   function updateDeleteBtnState() {
@@ -265,6 +315,8 @@
   }
 
   async function deleteCurrentEmail(m, opts = {}) {
+    const key = JSON.stringify([m.account, m.mailbox, m.id]);
+    if (pendingMessageActions.has(key)) return;
     const inTrash = isTrashMailbox(m.mailbox);
     const delKey = `${m.account}:${m.mailbox}:${m.id}`;
     if (inTrash && !opts.confirmed && state.deleteArmedKey !== delKey) {
@@ -283,10 +335,11 @@
 
     clearDeleteArm();
     cancelAutoRead();
+    pendingMessageActions.add(key);
     try {
-      await api(`/accounts/${encodeURIComponent(m.account)}/emails/${m.id}?mailbox=${encodeURIComponent(m.mailbox)}`, {
+      await enqueueWrite(() => api(`/accounts/${encodeURIComponent(m.account)}/emails/${m.id}?mailbox=${encodeURIComponent(m.mailbox)}`, {
         method: "DELETE",
-      });
+      }));
       removeEmailFromView(m);
       await Promise.allSettled([
         loadQueue(),
@@ -305,10 +358,11 @@
       setStatus("Queued delete (u to undo, Sync to push)", "ok");
     } catch (err) {
       setStatus("Delete failed: " + err.message, "err");
-    }
+    } finally { pendingMessageActions.delete(key); }
   }
 
   async function runSync(queueOnly = false) {
+    if (state.syncing) return;
     const syncBtn = $("syncBtn");
     const applyBtn = $("applyLocalBtn");
     const syncNowBtn = $("syncNowBtn");
@@ -326,28 +380,24 @@
     try {
       const base = (!syncAll && state.account) ? `/accounts/${encodeURIComponent(state.account)}/sync` : "/sync";
       const url = queueOnly ? `${base}?queue_only=1` : base;
-      await api(url, { method: "POST" });
+      const result = await enqueueWrite(() => api(url, { method: "POST" }));
       await Promise.all([
         loadAccounts(),
         loadMailboxes(),
         loadEmails({ silent: true }),
         loadQueue(),
       ]);
-      if (state.currentEmail) {
-        const mb = encodeURIComponent(state.currentEmail.mailbox);
-        const refreshed = await api(`/accounts/${encodeURIComponent(state.currentEmail.account)}/emails/${state.currentEmail.id}?mailbox=${mb}`).catch(() => null);
-        if (!refreshed || JSON.stringify(refreshed.flags) !== JSON.stringify(state.currentEmail.flags)) {
-          state.currentEmail = refreshed;
-          renderReader();
-        }
-      }
-      setStatus(queueOnly ? "Applied local queue" : "Synced", "ok");
+      await refreshCurrentEmail();
+      if (result?.message) setStatus(result.message, result.status === "partial" ? "" : "err");
+      else if (result?.status === "retryable") setStatus("Sync incomplete; retry when available", "err");
+      else if (result?.ok !== true) setStatus("Sync incomplete; check Queue", "err");
+      else setStatus(queueOnly ? "Applied local queue" : "Synced", "ok");
     } catch (err) {
       setStatus("Sync failed: " + err.message, "err");
     } finally {
       state.syncing = false;
       state.ignoreEventsUntil = Date.now() + 1000;
-      liveRefreshPending = false;
+      if (liveRefreshPending) scheduleLiveRefresh();
       syncBtn.disabled = false;
       applyBtn.disabled = false;
       syncNowBtn.disabled = false;
@@ -355,7 +405,9 @@
   }
 
   async function loadAccounts() {
+    const seq = ++state.accountsReqSeq;
     const data = await api("/accounts");
+    if (seq !== state.accountsReqSeq) return;
     const nextAccounts = data.accounts || [];
     const prevSig = JSON.stringify(state.accounts);
     const nextSig = JSON.stringify(nextAccounts);
@@ -391,8 +443,10 @@
   }
 
   async function refreshUnifiedInboxCounts() {
+    const seq = ++state.inboxCountsReqSeq;
     try {
       const data = await api("/emails?scope=inboxes&limit=1&offset=0");
+      if (seq !== state.inboxCountsReqSeq) return;
       const nextTotal = data.total || 0;
       const nextUnread = data.unread || 0;
       if (nextTotal !== state.inboxTotal || nextUnread !== state.inboxUnreadTotal) {
@@ -450,6 +504,10 @@
       if (updated && !sameFlags(cur.flags, updated.flags)) {
         cur.flags = (updated.flags || []).slice();
         syncReaderFlagsInPlace(cur);
+      } else if (!updated && silent && !state.syncing) {
+        // A list page can change when new mail arrives. Check the item itself
+        // before clearing the reader.
+        await refreshCurrentEmail();
       }
     }
   }
@@ -541,6 +599,8 @@
     clearDeleteArm();
     const acc = accountName || state.account;
     const mb = mailboxName || state.mailbox;
+    const seq = ++state.readerReqSeq;
+    state.currentEmail = null;
     state.selectedId = id;
     state.selectedAccount = acc;
     state.selectedMailbox = mb;
@@ -555,11 +615,12 @@
     try {
       const qs = mb ? `?mailbox=${encodeURIComponent(mb)}` : "";
       const data = await api(`/accounts/${encodeURIComponent(acc)}/emails/${id}${qs}`);
-      if (state.selectedId !== id || state.selectedAccount !== acc || state.selectedMailbox !== mb) return;
+      if (seq !== state.readerReqSeq || state.selectedId !== id || state.selectedAccount !== acc || state.selectedMailbox !== mb) return;
       state.currentEmail = data;
       renderReader();
       scheduleAutoRead(data);
     } catch (err) {
+      if (seq !== state.readerReqSeq || state.selectedId !== id || state.selectedAccount !== acc || state.selectedMailbox !== mb) return;
       $("reader").innerHTML =
         `<div class="reader-header"><div class="reader-mobile-bar"><button id="mobileBackBtn" class="mobile-back-btn" type="button" aria-label="Back to list"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg><span>Back</span></button></div></div>` +
         `<div class="empty">Failed to load email: ${esc(err.message)}</div>`;

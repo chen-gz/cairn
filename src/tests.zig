@@ -12,7 +12,7 @@ const watcher = @import("watcher.zig");
 const schema_sql =
     \\CREATE TABLE collections (id TEXT PRIMARY KEY, kind TEXT, account TEXT, name TEXT);
     \\CREATE TABLE objects (id INTEGER PRIMARY KEY, hash TEXT, size INTEGER);
-    \\CREATE TABLE items (id INTEGER PRIMARY KEY, collection TEXT, seq INTEGER, deleted INTEGER, marks INTEGER, keywords TEXT, object INTEGER, changed INTEGER, retained_by INTEGER);
+    \\CREATE TABLE items (id INTEGER PRIMARY KEY, collection TEXT, seq INTEGER, deleted INTEGER, marks INTEGER, keywords TEXT, object INTEGER, changed INTEGER, retained_by INTEGER, link_id TEXT);
     \\CREATE TABLE bindings (item INTEGER, handle TEXT, base_present INTEGER, base_marks INTEGER, base_flags_known INTEGER, base_keywords TEXT);
     \\CREATE TABLE summary (item INTEGER, uid TEXT, title TEXT, sender TEXT, sender_name TEXT, date TEXT, size INTEGER, attachment INTEGER);
     \\CREATE TABLE summary_value (item INTEGER, name TEXT, value TEXT);
@@ -46,6 +46,7 @@ const SeedFixture = struct {
         try tmp.dir.createDirPath(io, "objects/dd");
         try tmp.dir.createDirPath(io, "home/.config/himalaya");
         try tmp.dir.createDirPath(io, "xdg/himalaya");
+        try tmp.dir.createDirPath(io, "xdg/neverest");
         try tmp.dir.createDirPath(io, "bin");
 
         // Blob 1: exercises empty multipart part, invalid UTF-8 with "=?", ISO-8859-1*en,
@@ -123,17 +124,24 @@ const SeedFixture = struct {
         });
         try tmp.dir.writeFile(io, .{
             .sub_path = "xdg/himalaya/config.toml",
-            .data =
-            \\# XDG config overrides HOME
-            \\[accounts."gmail"] # inline comment
-            \\email = "xdg-gmail@example.com" # primary
-            \\display-name = "Doe, John" # comma requires RFC 5322 quoting
-            \\
-            \\[accounts."me@example.com"]
-            \\email = "me@example.com"
-            \\display-name = "Me"
-            ,
+            .data = try std.fmt.allocPrint(arena,
+                \\# XDG config overrides HOME
+                \\[accounts."gmail"] # inline comment
+                \\email = "xdg-gmail@example.com" # primary
+                \\display-name = "Doe, John" # comma requires RFC 5322 quoting
+                \\pimdir.root = "{s}"
+                \\pimdir.account = "gmail"
+                \\[accounts.icloud]
+                \\email = "icloud@example.com"
+                \\pimdir.root = "{s}"
+                \\pimdir.account = "icloud"
+                \\
+                \\[accounts."me@example.com"]
+                \\email = "me@example.com"
+                \\display-name = "Me"
+            , .{ root_path, root_path }),
         });
+        try tmp.dir.writeFile(io, .{ .sub_path = "xdg/neverest/config.toml", .data = try std.fmt.allocPrint(arena, "[accounts.gmail]\nstore.root = \"{s}\"\n[accounts.icloud]\nstore.root = \"{s}\"\n", .{ root_path, root_path }) });
 
         // Mock CLI scripts that log invocations and return deterministic JSON.
         const cli_log = try std.fmt.allocPrint(arena, "{s}/cli.log", .{root_path});
@@ -231,7 +239,7 @@ const SeedFixture = struct {
             \\  (2, 'gmail:in', 'set-flags', '{{"seq":10,"base":[],"flags":["\\Seen","\\Flagged"]}}', NULL, NULL, NULL),
             \\  (3, 'gmail:in', 'move', '{{"seq":30}}', 'gmail:all', NULL, NULL),
             \\  (7, 'gmail:all', 'submit', '{{"rcpts":["dest@example.com"]}}', NULL, 4, NULL);
-            ,
+        ,
             .{
                 schema_sql,
                 hash_mime_edge,
@@ -247,15 +255,7 @@ const SeedFixture = struct {
             },
         );
 
-        const res = try std.process.run(arena, io, .{
-            .argv = &.{ "sqlite3", db_path, seed_sql },
-            .stdout_limit = .limited(64 * 1024),
-            .stderr_limit = .limited(64 * 1024),
-        });
-        if (!res.term.success()) {
-            std.debug.print("sqlite3 seed failed: {s}\n", .{res.stderr});
-            return error.SqliteSeedFailed;
-        }
+        try neverest.sqlite.seedTestDatabase(arena, db_path, seed_sql);
 
         return .{
             .tmp = tmp,
@@ -278,6 +278,7 @@ const SeedFixture = struct {
             .store_root = self.root_path,
             .default_account = "gmail",
             .xdg_config_home = xdg,
+            .home_dir = self.home_dir,
             .neverest_bin = self.mock_neverest,
             .himalaya_bin = self.mock_himalaya,
             .write_mutex = write_mutex,
@@ -290,6 +291,52 @@ fn writeExecutable(dir: Io.Dir, io: Io, sub_path: []const u8, data: []const u8) 
     defer f.close(io);
     try f.writeStreamingAll(io, data);
     try f.setPermissions(io, .executable_file);
+}
+
+test "Gmail read state stages the matching INBOX and All Mail copies by message identity" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx = try SeedFixture.init(io, arena);
+    defer fx.deinit();
+    const db_path = try std.fs.path.join(arena, &.{ fx.root_path, "pimdir.db" });
+    try neverest.sqlite.seedTestDatabase(arena, db_path, "UPDATE items SET link_id = 'same-message' WHERE id IN (3, 4);" ++
+        "UPDATE items SET seq = 99 WHERE id = 4;" ++
+        "UPDATE items SET link_id = 'same-message', object = 1 WHERE id IN (2, 7);");
+    var mutex: Io.Mutex = .init;
+    const store = fx.store(io, &mutex, fx.xdg_dir);
+
+    const unread_result = try store.updateFlags(arena, "gmail", "INBOX", 20, &.{}, &.{ "\\Seen", "\\Flagged" });
+    try std.testing.expect(mem.find(u8, unread_result, "\"mirrored\":true") != null);
+    var log = try fx.tmp.dir.readFileAlloc(io, "cli.log", arena, .limited(64 * 1024));
+    try std.testing.expect(mem.find(u8, log, "pimdir flag remove -m gmail:in -f \\Seen -f \\Flagged 20") != null);
+    try std.testing.expect(mem.find(u8, log, "pimdir flag remove -m gmail:all -f \\Seen 99") != null);
+    try std.testing.expect(mem.find(u8, log, "pimdir flag remove -m gmail:all -f \\Seen -f \\Flagged") == null);
+    try std.testing.expect(mem.find(u8, log, "-m icloud/imap/INBOX") == null);
+
+    // Simulate the local queue having been applied, then mark the All Mail
+    // copy read. The corresponding INBOX item has a different local sequence.
+    try neverest.sqlite.seedTestDatabase(arena, db_path, "UPDATE items SET marks = 0 WHERE id IN (3, 4);");
+    const read_result = try store.updateFlags(arena, "gmail", "[Gmail]/All Mail", 99, &.{"\\Seen"}, &.{});
+    try std.testing.expect(mem.find(u8, read_result, "\"mirrored\":true") != null);
+    log = try fx.tmp.dir.readFileAlloc(io, "cli.log", arena, .limited(64 * 1024));
+    try std.testing.expect(mem.find(u8, log, "pimdir flag add -m gmail:all -f \\Seen 99") != null);
+    try std.testing.expect(mem.find(u8, log, "pimdir flag add -m gmail:in -f \\Seen 20") != null);
+
+    // An already marked peer needs no duplicate queue action.
+    try neverest.sqlite.seedTestDatabase(arena, db_path, "UPDATE items SET marks = 1 WHERE id = 4;");
+    const before = log.len;
+    const no_duplicate = try store.updateFlags(arena, "gmail", "INBOX", 20, &.{"\\Seen"}, &.{});
+    try std.testing.expect(mem.find(u8, no_duplicate, "\"mirrored\":false") != null);
+    log = try fx.tmp.dir.readFileAlloc(io, "cli.log", arena, .limited(64 * 1024));
+    try std.testing.expect(mem.find(u8, log[before..], "pimdir flag add -m gmail:all") == null);
+
+    // A pending unread action takes precedence over the peer's stored marks.
+    try neverest.sqlite.seedTestDatabase(arena, db_path, "INSERT INTO queue (id, collection, action, payload) " ++
+        "VALUES (8, 'gmail:all', 'set-flags', '{\"seq\":99,\"flags\":[]}');");
+    const pending_unread = try store.updateFlags(arena, "gmail", "INBOX", 20, &.{"\\Seen"}, &.{});
+    try std.testing.expect(mem.find(u8, pending_unread, "\"mirrored\":true") != null);
 }
 
 test "integration: Store + MIME + NeverestBackend + server.dispatch over SQLite pimdir.db" {
@@ -362,6 +409,13 @@ test "integration: Store + MIME + NeverestBackend + server.dispatch over SQLite 
     const q_like_res = try std.json.parseFromSliceLeaky(neverest.ListResult, arena, q_like_resp.body, .{});
     try std.testing.expectEqual(@as(usize, 1), q_like_res.total);
 
+    // A pending Seen flag outside the page must still affect every search count.
+    for ([_]usize{ 0, 1, 20 }) |offset| {
+        const page = try nv_store.listEmails(arena, null, "INBOX", 1, offset, "alice", .all);
+        try std.testing.expectEqual(@as(usize, 3), page.total);
+        try std.testing.expectEqual(@as(usize, 0), page.unread);
+    }
+
     // - pending move hides seq=30 in scope=mailbox
     const mb_emails = try server.dispatch(arena, .GET, "/emails?account=gmail&mailbox=INBOX&scope=mailbox", "", auth, "tok", backend);
     try std.testing.expectEqual(http.Status.ok, mb_emails.status);
@@ -427,9 +481,32 @@ test "integration: Store + MIME + NeverestBackend + server.dispatch over SQLite 
     try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .DELETE, "/accounts/gmail/queue/1", "", auth, "tok", backend)).status);
     try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .POST, "/accounts/gmail/sync?queue_only=1", "", auth, "tok", backend)).status);
 
+    var already_running: std.atomic.Value(bool) = .init(true);
+    nv.store.sync_running = &already_running;
+    const duplicate_sync = try server.dispatch(arena, .POST, "/accounts/gmail/sync", "", auth, "tok", backend);
+    try std.testing.expectEqual(http.Status.conflict, duplicate_sync.status);
+    try std.testing.expect(already_running.load(.acquire));
+    already_running.store(false, .release);
+    const intent_result = try server.dispatch(arena, .POST, "/accounts/gmail/sync?intents_only=1", "", auth, "tok", backend);
+    try std.testing.expectEqual(http.Status.ok, intent_result.status);
+    const parsed_sync = try std.json.parseFromSliceLeaky(std.json.Value, arena, intent_result.body, .{});
+    try std.testing.expect(parsed_sync.object.get("ok").?.bool);
+    try std.testing.expect(!already_running.load(.acquire));
+    const auto_merge = try server.dispatch(arena, .POST, "/accounts/gmail/sync", "", auth, "tok", backend);
+    try std.testing.expectEqual(http.Status.ok, auto_merge.status);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "xdg/neverest/config.toml", .data = "[accounts.gmail]\nstore.root = \"/nonexistent/mismatched\"\n" });
+    const wrong_store = try server.dispatch(arena, .POST, "/accounts/gmail/sync", "", auth, "tok", backend);
+    try std.testing.expectEqual(http.Status.conflict, wrong_store.status);
     const cli_log = try fx.tmp.dir.readFileAlloc(io, "cli.log", arena, .limited(64 * 1024));
-    try std.testing.expect(mem.find(u8, cli_log, "HIMALAYA --json -a gmail pimdir message add -m gmail:drafts -f draft") != null);
+    try std.testing.expect(mem.find(u8, cli_log, "pimdir message add -m gmail:drafts -f draft") != null);
     try std.testing.expect(mem.find(u8, cli_log, "NEVEREST --json -a gmail sync --queue-only") != null);
+    try std.testing.expect(mem.find(u8, cli_log, "sync --intents-only") != null);
+    try std.testing.expect(mem.find(u8, cli_log, "NEVEREST --json -a gmail sync -c ") != null);
+    try std.testing.expect(mem.find(u8, cli_log, "conflict resolve") == null);
+    try std.testing.expect(mem.find(u8, cli_log, "--prefer-local") == null);
+    try std.testing.expect(mem.find(u8, cli_log, "--prefer-remote") == null);
+    try std.testing.expect(mem.find(u8, cli_log, "-b pimdir message move") != null);
+    try std.testing.expect(mem.find(u8, cli_log, "-b pimdir message delete") != null);
 
     // Missing config (both xdg_config_home and home_dir empty) -> SendConfigMissing -> HTTP 422
     var no_cfg_nv: server.NeverestBackend = .{
@@ -444,6 +521,7 @@ test "integration: Store + MIME + NeverestBackend + server.dispatch over SQLite 
 fn spawnAndServe(
     io: Io,
     listener: *Io.net.Server,
+    allowed_hosts: []const u8,
     api_token: ?[]const u8,
     backend: server.Backend,
     active_conns: *std.atomic.Value(usize),
@@ -453,7 +531,7 @@ fn spawnAndServe(
     const server_stream = try listener.accept(io);
     _ = active_conns.fetchAdd(1, .monotonic);
     return std.Thread.spawn(.{}, server.serveConnection, .{
-        std.testing.allocator, io, server_stream, api_token, backend, active_conns, active_sse, event_hub,
+        std.testing.allocator, io, server_stream, "127.0.0.1", allowed_hosts, api_token, backend, active_conns, active_sse, event_hub,
     });
 }
 
@@ -487,6 +565,7 @@ test "integration: live TCP HTTP round-trips via server.serveConnection over SQL
     var event_hub: watcher.EventHub = .{};
 
     const Case = struct {
+        allowed_hosts: []const u8 = "",
         raw: []const u8,
         expected_status: []const u8,
         expected_substr: []const u8,
@@ -494,6 +573,68 @@ test "integration: live TCP HTTP round-trips via server.serveConnection over SQL
     };
 
     const cases = [_]Case{
+        .{
+            .allowed_hosts = "mail.example.com",
+            .raw = "GET / HTTP/1.1\r\nHost: mail.example.com\r\nConnection: close\r\n\r\n",
+            .expected_status = "HTTP/1.1 200 OK\r\n",
+            .expected_substr = "<title>Cairn</title>",
+            .expect_no_store = false,
+        },
+        .{
+            .allowed_hosts = "mail.example.com",
+            .raw = "GET /accounts HTTP/1.1\r\nHost: mail.example.com\r\nConnection: close\r\n\r\n",
+            .expected_status = "HTTP/1.1 401 Unauthorized\r\n",
+            .expected_substr = "\"unauthorized\"",
+            .expect_no_store = true,
+        },
+        .{
+            .allowed_hosts = "mail.example.com",
+            .raw = "GET /accounts HTTP/1.1\r\nHost: mail.example.com\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
+            .expected_status = "HTTP/1.1 200 OK\r\n",
+            .expected_substr = "\"name\":\"icloud\"",
+            .expect_no_store = true,
+        },
+        .{
+            .allowed_hosts = "mail.example.com",
+            .raw = "HEAD /events?token=secret-tok HTTP/1.1\r\nHost: mail.example.com\r\nConnection: close\r\n\r\n",
+            .expected_status = "HTTP/1.1 200 OK\r\n",
+            .expected_substr = "content-type: text/event-stream; charset=utf-8",
+            .expect_no_store = false,
+        },
+        .{
+            .allowed_hosts = "mail.example.com",
+            .raw = "POST /accounts/gmail/sync?queue_only=1 HTTP/1.1\r\nHost: mail.example.com:443\r\nOrigin: https://mail.example.com\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
+            .expected_status = "HTTP/1.1 200 OK\r\n",
+            .expected_substr = "\"ok\":true",
+            .expect_no_store = true,
+        },
+        .{
+            .allowed_hosts = "mail.example.com",
+            .raw = "POST /accounts/gmail/sync HTTP/1.1\r\nHost: mail.example.com\r\nOrigin: https://evil.example\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
+            .expected_status = "HTTP/1.1 403 Forbidden\r\n",
+            .expected_substr = "cross-origin request blocked",
+            .expect_no_store = true,
+        },
+        .{
+            .allowed_hosts = "mail.example.com",
+            .raw = "GET /health HTTP/1.1\r\nHost: mail.example.com.evil.example\r\nConnection: close\r\n\r\n",
+            .expected_status = "HTTP/1.1 403 Forbidden\r\n",
+            .expected_substr = "invalid Host header",
+            .expect_no_store = false,
+        },
+        .{
+            .raw = "GET /accounts HTTP/1.1\r\nHost: evil.example:3579\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
+            .expected_status = "HTTP/1.1 403 Forbidden\r\n",
+            .expected_substr = "invalid Host header",
+            .expect_no_store = false,
+        },
+        .{
+            .raw = "GET /events?token=secret-tok HTTP/1.1\r\nHost: evil.example:3579\r\nConnection: close\r\n\r\n",
+            .expected_status = "HTTP/1.1 403 Forbidden\r\n",
+            .expected_substr = "invalid Host header",
+            .expect_no_store = false,
+        },
+
         .{
             .raw = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             .expected_status = "HTTP/1.1 200 OK\r\n",
@@ -503,7 +644,7 @@ test "integration: live TCP HTTP round-trips via server.serveConnection over SQL
         .{
             .raw = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             .expected_status = "HTTP/1.1 200 OK\r\n",
-            .expected_substr = "{\"status\":\"ok\"}",
+            .expected_substr = "{\"status\":\"ok\",\"service\":\"cairn\",\"protocol\":2}",
             .expect_no_store = true,
         },
         .{
@@ -564,7 +705,7 @@ test "integration: live TCP HTTP round-trips via server.serveConnection over SQL
 
     for (cases, 0..) |c, idx| {
         var client = try addr.connect(io, .{ .mode = .stream });
-        const th = try spawnAndServe(io, &listener, "secret-tok", backend, &active_conns, &active_sse, &event_hub);
+        const th = try spawnAndServe(io, &listener, c.allowed_hosts, "secret-tok", backend, &active_conns, &active_sse, &event_hub);
         defer th.join();
 
         var wbuf: [4096]u8 = undefined;
@@ -591,7 +732,7 @@ test "integration: live TCP HTTP round-trips via server.serveConnection over SQL
     // Keep-alive pipelined/sequential requests over a single TCP stream
     {
         var client = try addr.connect(io, .{ .mode = .stream });
-        const th = try spawnAndServe(io, &listener, "secret-tok", backend, &active_conns, &active_sse, &event_hub);
+        const th = try spawnAndServe(io, &listener, "", "secret-tok", backend, &active_conns, &active_sse, &event_hub);
         defer th.join();
 
         var wbuf: [4096]u8 = undefined;
@@ -607,7 +748,7 @@ test "integration: live TCP HTTP round-trips via server.serveConnection over SQL
         const resp = try cr.interface.allocRemaining(arena, .limited(64 * 1024));
         client.close(io);
 
-        try std.testing.expect(mem.find(u8, resp, "{\"status\":\"ok\"}") != null);
+        try std.testing.expect(mem.find(u8, resp, "{\"status\":\"ok\",\"service\":\"cairn\",\"protocol\":2}") != null);
         try std.testing.expect(mem.find(u8, resp, "Quarterly 100%_Match summary") != null);
     }
     try std.testing.expectEqual(@as(usize, 0), active_conns.load(.monotonic));
@@ -682,6 +823,8 @@ test "integration: embedded web assets CSP, comment-safe injectCsp, and JS synta
     const hm_end = mem.findPos(u8, script_src, hm_start, "function sortMailboxes(") orelse return error.MissingSortMailboxes;
     const fq_start = mem.find(u8, script_src, "function findQueueHandleForItem(") orelse return error.MissingFindQueueHandle;
     const fq_end = mem.findPos(u8, script_src, fq_start, "async function undoLastAction(") orelse return error.MissingUndoLastAction;
+    const frame_key_start = mem.find(u8, script_src, "function focusedEmailFrame(") orelse return error.MissingFrameShortcut;
+    const frame_key_end = mem.findPos(u8, script_src, frame_key_start, "window.addEventListener(\"blur\", reportEmailFrameFocus);") orelse return error.MissingFrameFocusListener;
 
     const harness = try std.fmt.allocPrint(
         arena,
@@ -719,9 +862,33 @@ test "integration: embedded web assets CSP, comment-safe injectCsp, and JS synta
         \\assert(isHiddenMailbox('Important', 'gmail'));
         \\assert(!isHiddenMailbox('Important', 'icloud'));
         \\assert(!isHiddenMailbox('INBOX', 'gmail'));
+        \\const reports = [];
+        \\const window = {{webkit: {{messageHandlers: {{cairnApp: {{postMessage: m => reports.push(m)}}}}}}}};
+        \\const frame = {{matches: selector => selector === 'iframe.html-frame', closest: () => true, contentDocument: {{activeElement: {{tagName: 'BODY'}}}}}};
+        \\const document = {{activeElement: frame}};
+        \\let pane = 1, deletes = 0;
+        \\function setFocusedPane(i) {{ pane = i; }}
+        \\function isEditableTarget(el) {{ return el?.tagName === 'INPUT'; }}
+        \\class KeyboardEvent {{
+        \\  constructor(type, options) {{ Object.assign(this, options, {{type, defaultPrevented: false}}); }}
+        \\  preventDefault() {{ this.defaultPrevented = true; }}
+        \\}}
+        \\function handleKeydown(e) {{ if (e.key === 'd') {{ deletes++; e.preventDefault(); }} }}
+        \\{s}
+        \\reportEmailFrameFocus();
+        \\assert.strictEqual(pane, 2);
+        \\assert.deepStrictEqual(reports[0], {{action: 'emailFrameFocus', focused: true}});
+        \\assert(window.__cairnHandleEmailFrameKey({{type: 'keydown', key: 'd', code: 'KeyD'}}));
+        \\frame.contentDocument.activeElement = {{tagName: 'INPUT'}};
+        \\assert(!window.__cairnHandleEmailFrameKey({{type: 'keydown', key: 'd', code: 'KeyD'}}));
+        \\assert.strictEqual(deletes, 1);
+        \\document.activeElement = null;
+        \\reportEmailFrameFocus();
+        \\assert.strictEqual(reports[1].focused, false);
+        \\assert(!window.__cairnHandleEmailFrameKey({{type: 'keydown', key: 'd', code: 'KeyD'}}));
         \\
     ,
-        .{ script_src[fn_start..fn_end], script_src[sm_start..sm_end], script_src[sf_start..sf_end], script_src[hm_start..hm_end], script_src[fq_start..fq_end] },
+        .{ script_src[fn_start..fn_end], script_src[sm_start..sm_end], script_src[sf_start..sf_end], script_src[hm_start..hm_end], script_src[fq_start..fq_end], script_src[frame_key_start..frame_key_end] },
     );
 
     try tmp.dir.writeFile(io, .{ .sub_path = "ui_harness.js", .data = harness });

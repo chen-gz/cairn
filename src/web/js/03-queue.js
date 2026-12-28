@@ -1,8 +1,15 @@
   async function loadQueue() {
+    const seq = ++state.queueReqSeq;
+    const scope = JSON.stringify([state.unifiedInbox, state.account]);
+    const isLatest = () => seq === state.queueReqSeq && scope === JSON.stringify([state.unifiedInbox, state.account]);
     const targetAccounts = state.unifiedInbox
       ? state.accounts.map((a) => a.name)
       : (state.account ? [state.account] : []);
-    if (targetAccounts.length === 0) return;
+    if (targetAccounts.length === 0) {
+      state.queue = { actions: [], parked: [], unpushed: [], errors: [], refused: [] };
+      $("queueCount").textContent = "0";
+      return;
+    }
     try {
       const results = await Promise.all(
         targetAccounts.map(async (acc) => {
@@ -12,11 +19,12 @@
             actions: tag(data && data.actions),
             parked: tag(data && data.parked),
             unpushed: tag(data && data.unpushed),
-            errors: tag(data && data.errors),
+            errors: tag((data && data.errors || []).map(error => typeof error === "string" ? { error } : error)),
             refused: tag(data && data.refused),
           };
         })
       );
+      if (!isLatest()) return;
       const merged = { actions: [], parked: [], unpushed: [], errors: [], refused: [] };
       for (const q of results) {
         merged.actions.push(...q.actions);
@@ -25,8 +33,8 @@
         merged.errors.push(...q.errors);
         merged.refused.push(...q.refused);
       }
-      const prevSig = JSON.stringify([state.queue.actions, state.queue.parked, state.queue.unpushed, state.queue.refused]);
-      const nextSig = JSON.stringify([merged.actions, merged.parked, merged.unpushed, merged.refused]);
+      const prevSig = JSON.stringify([state.queue.actions, state.queue.parked, state.queue.unpushed, state.queue.refused, state.queue.errors]);
+      const nextSig = JSON.stringify([merged.actions, merged.parked, merged.unpushed, merged.refused, merged.errors]);
       const qChanged = prevSig !== nextSig;
       state.queue = merged;
       const count = merged.actions.length + merged.parked.length + merged.unpushed.length;
@@ -34,7 +42,11 @@
       if (qChanged && state.emails.length > 0) renderEmailList();
       if (qChanged && !$("queueModal").hidden) renderQueueModal();
     } catch (err) {
-      $("queueCount").textContent = "?";
+      if (isLatest()) {
+        state.queue = { actions: [], parked: [], unpushed: [], refused: [], errors: [{ error: err.message, subject: "Unable to load queue" }] };
+        $("queueCount").textContent = "?";
+        if (!$("queueModal").hidden) renderQueueModal();
+      }
     }
   }
 
@@ -83,6 +95,28 @@
     return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
   }
 
+  function isUnconfirmedSend(row) {
+    return row.kind === "submit" && (row.unconfirmed === true || String(row.error || "").startsWith("unconfirmed: "));
+  }
+
+  function queueRecoveryHint(row, section) {
+    if (isUnconfirmedSend(row)) {
+      return "This message may already have been sent. Check Sent Mail or confirm delivery before sending it again. Dismissing the record cannot recall the message.";
+    }
+    if (section === "Refused") {
+      return "The server refused this change. Check the reason and correct the affected item or account permissions.";
+    }
+    if (section !== "Parked") return "";
+    const reason = String(row.error || "").toLowerCase();
+    if (reason.includes("unknown seq")) {
+      return "The original mailbox item is unavailable. Check other folders and cancel this action if it is no longer needed.";
+    }
+    if (reason.includes("conflict") || reason.includes("diverg")) {
+      return "Sync automatically merges compatible changes. This action remains parked.";
+    }
+    return "This action is paused. Review the error and cancel the obsolete record before repeating the action.";
+  }
+
   async function viewQueueEmail(row, metaInfo) {
     const handle = String(row.handle ?? row.row);
     const acc = row._account || state.account;
@@ -125,6 +159,7 @@
       editBtn.type = "button";
       editBtn.textContent = "Edit in Compose";
       editBtn.onclick = () => {
+        if (isUnconfirmedSend(row) && !window.confirm("This message may already have been sent. Verify delivery before creating a replacement. Continue to Compose?")) return;
         $("queueModal").hidden = true;
         state.queuePreview = null;
         openCompose({
@@ -144,7 +179,7 @@
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.className = "danger-btn";
-      cancelBtn.textContent = m.kind === "submit" ? "Cancel Send" : "Cancel";
+      cancelBtn.textContent = isUnconfirmedSend(row) ? "Dismiss Send Record" : m.kind === "submit" ? "Cancel Send" : "Cancel";
       cancelBtn.onclick = async () => {
         state.queuePreview = null;
         await cancelQueueRow(handle, previewAcc);
@@ -173,6 +208,14 @@
         `</div>` +
         (attHtml ? `<div class="pills" style="margin-top:8px;">${attHtml}</div>` : "");
       body.appendChild(header);
+
+      const recoveryHint = queueRecoveryHint(row, row.unconfirmed || row.error ? "Parked" : "");
+      if (row.error || recoveryHint) {
+        const warning = document.createElement("div");
+        warning.className = "queue-meta";
+        warning.textContent = [row.error, recoveryHint].filter(Boolean).join(" · ");
+        body.appendChild(warning);
+      }
 
       const previewBody = document.createElement("div");
       previewBody.className = "queue-preview-body";
@@ -204,8 +247,9 @@
     const parked = state.queue.parked || [];
     const unpushed = state.queue.unpushed || [];
     const refused = state.queue.refused || [];
+    const errors = state.queue.errors || [];
 
-    if (actions.length === 0 && parked.length === 0 && unpushed.length === 0 && refused.length === 0) {
+    if (actions.length === 0 && parked.length === 0 && unpushed.length === 0 && refused.length === 0 && errors.length === 0) {
       body.innerHTML = `<div class="empty">No pending local changes</div>`;
       return;
     }
@@ -233,13 +277,15 @@
         ].filter(Boolean).join(" · ");
         const info = document.createElement("div");
         info.className = "queue-info";
+        const recoveryHint = queueRecoveryHint(r, title);
         info.innerHTML =
           `<div class="queue-kind">` +
             `<span class="queue-badge${lbl.cls ? " " + lbl.cls : ""}">${esc(lbl.badge)}</span>` +
             (lbl.detail ? `<span>${esc(lbl.detail)}</span>` : "") +
           `</div>` +
           `<div class="queue-sub${canPreview ? " clickable" : ""}">${esc(r.subject || "(no subject)")}</div>` +
-          `<div class="queue-meta">${esc(meta)}</div>`;
+          `<div class="queue-meta">${esc(meta)}</div>` +
+          (recoveryHint ? `<div class="queue-meta">${esc(recoveryHint)}</div>` : "");
         if (canPreview) {
           info.querySelector(".queue-sub").onclick = () => viewQueueEmail(r, meta);
         }
@@ -257,7 +303,7 @@
           if (cancellable) {
             const btn = document.createElement("button");
             btn.className = "danger-btn";
-            btn.textContent = "Cancel";
+            btn.textContent = isUnconfirmedSend(r) ? "Dismiss" : "Cancel";
             btn.onclick = () => cancelQueueRow(String(r.handle ?? r.row), rowAcc);
             btnWrap.appendChild(btn);
           }
@@ -271,5 +317,6 @@
     addSection("Pending Push to Remote", unpushed, false);
     addSection("Parked", parked, true);
     addSection("Refused", refused, false);
+    addSection("Errors", errors, false);
   }
 

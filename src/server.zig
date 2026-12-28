@@ -67,6 +67,7 @@ pub fn normalizeListenHost(host: []const u8) []const u8 {
 pub const ServerConfig = struct {
     listen_host: []const u8 = "127.0.0.1",
     listen_port: u16 = 3579,
+    allowed_hosts: []const u8 = "",
     store_root: []const u8,
     home_dir: []const u8 = "",
     xdg_config_home: []const u8 = "",
@@ -74,7 +75,6 @@ pub const ServerConfig = struct {
     api_token: ?[]const u8 = null,
     neverest_bin: []const u8 = "neverest",
     himalaya_bin: []const u8 = "himalaya",
-    sqlite_bin: []const u8 = "sqlite3",
 };
 
 pub const MailboxesResult = struct {
@@ -103,7 +103,7 @@ pub const Route = union(enum) {
     accounts,
     sync: struct {
         account: ?[]const u8,
-        queue_only: bool,
+        mode: neverest.SyncMode,
     },
     mailboxes: struct {
         account: ?[]const u8,
@@ -165,7 +165,7 @@ pub const Backend = struct {
     ctx: *anyopaque,
     list_accounts: *const fn (ctx: *anyopaque, arena: Allocator) anyerror![]neverest.AccountInfo,
     list_mailboxes: *const fn (ctx: *anyopaque, arena: Allocator, account: ?[]const u8) anyerror!MailboxesResult,
-    sync_store: *const fn (ctx: *anyopaque, arena: Allocator, account: ?[]const u8, queue_only: bool) anyerror![]u8,
+    sync_store: *const fn (ctx: *anyopaque, arena: Allocator, account: ?[]const u8, mode: neverest.SyncMode) anyerror![]u8,
     list_emails: *const fn (ctx: *anyopaque, arena: Allocator, account: ?[]const u8, mailbox: []const u8, limit: usize, offset: usize, query: ?[]const u8, scope: neverest.SearchScope) anyerror!neverest.ListResult,
     get_email: *const fn (ctx: *anyopaque, arena: Allocator, account: ?[]const u8, mailbox: ?[]const u8, id: u64) anyerror!?neverest.EmailResponse,
     update_flags: *const fn (ctx: *anyopaque, arena: Allocator, account: ?[]const u8, mailbox: []const u8, id: u64, add: []const []const u8, remove: []const []const u8) anyerror![]u8,
@@ -218,9 +218,9 @@ pub const NeverestBackend = struct {
         return .{ .account = res.account, .mailboxes = res.mailboxes };
     }
 
-    fn syncStoreImpl(ctx: *anyopaque, arena: Allocator, account: ?[]const u8, queue_only: bool) anyerror![]u8 {
+    fn syncStoreImpl(ctx: *anyopaque, arena: Allocator, account: ?[]const u8, mode: neverest.SyncMode) anyerror![]u8 {
         const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
-        return self.store.sync(arena, account, queue_only);
+        return self.store.sync(arena, account, mode);
     }
 
     fn listEmailsImpl(ctx: *anyopaque, arena: Allocator, account: ?[]const u8, mailbox: []const u8, limit: usize, offset: usize, query: ?[]const u8, scope: neverest.SearchScope) anyerror!neverest.ListResult {
@@ -311,9 +311,10 @@ pub fn parseRoute(arena: Allocator, target: []const u8, method: http.Method) !Ro
     } else null;
 
     if (mem.eql(u8, sub_path, "/sync")) {
+        if (parseBoolParam(getQueryParam(query, "queue_only")) and parseBoolParam(getQueryParam(query, "intents_only"))) return .{ .bad_request = "conflicting sync modes" };
         return .{ .sync = .{
             .account = account,
-            .queue_only = parseBoolParam(getQueryParam(query, "queue_only")),
+            .mode = if (parseBoolParam(getQueryParam(query, "queue_only"))) .queue_only else if (parseBoolParam(getQueryParam(query, "intents_only"))) .intents_only else .full,
         } };
     }
 
@@ -475,7 +476,7 @@ pub fn dispatch(
         },
         .health => return .{
             .status = .ok,
-            .body = "{\"status\":\"ok\"}",
+            .body = "{\"status\":\"ok\",\"service\":\"cairn\",\"protocol\":2}",
         },
         else => {},
     }
@@ -545,7 +546,7 @@ pub fn dispatch(
             return .{ .status = .ok, .body = body };
         },
         .sync => |params| {
-            const body = backend.sync_store(backend.ctx, arena, params.account, params.queue_only) catch |err| {
+            const body = backend.sync_store(backend.ctx, arena, params.account, params.mode) catch |err| {
                 return backendErrorResponse(arena, err);
             };
             return .{ .status = .ok, .body = body };
@@ -713,6 +714,12 @@ fn backendErrorResponse(arena: Allocator, err: anyerror) !Response {
             .body = try jsonError(arena, "invalid object hash"),
         };
     }
+    if (err == neverest.StoreError.SyncInProgress) {
+        return .{ .status = .conflict, .body = try jsonError(arena, "sync already in progress") };
+    }
+    if (err == neverest.StoreError.StoreConfigMismatch) {
+        return .{ .status = .conflict, .body = try jsonError(arena, "CLI config store root or account does not match Cairn; check Neverest and Himalaya config.toml") };
+    }
     if (err == neverest.StoreError.SendConfigMissing) {
         return .{
             .status = .unprocessable_entity,
@@ -726,10 +733,14 @@ fn backendErrorResponse(arena: Allocator, err: anyerror) !Response {
 }
 
 pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
+    if (!validateAllowedHosts(cfg.allowed_hosts)) return error.InvalidAllowedHosts;
+    if ((cfg.allowed_hosts.len > 0 or !isLoopbackHost(cfg.listen_host)) and (cfg.api_token == null or cfg.api_token.?.len == 0)) return error.ExternalAccessRequiresToken;
+
     var db_pool = neverest.sqlite.Pool.init(gpa);
     defer db_pool.deinit();
 
     var write_mutex: Io.Mutex = .init;
+    var sync_running: std.atomic.Value(bool) = .init(false);
     var nv_backend: NeverestBackend = .{
         .home_dir = cfg.home_dir,
         .store = .{
@@ -737,10 +748,11 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
             .store_root = cfg.store_root,
             .default_account = cfg.default_account,
             .xdg_config_home = cfg.xdg_config_home,
+            .home_dir = cfg.home_dir,
             .neverest_bin = cfg.neverest_bin,
             .himalaya_bin = cfg.himalaya_bin,
-            .sqlite_bin = cfg.sqlite_bin,
             .write_mutex = &write_mutex,
+            .sync_running = &sync_running,
             .db_pool = &db_pool,
         },
     };
@@ -762,8 +774,8 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
     };
 
     std.log.info(
-        "Cairn HTTP API listening on http://{s}:{d} (neverest store: {s}, sqlite: {s})",
-        .{ cfg.listen_host, cfg.listen_port, cfg.store_root, if (neverest.sqlite.enabled) "in-process" else "cli" },
+        "Cairn HTTP API listening on http://{s}:{d} (neverest store: {s}, sqlite: in-process)",
+        .{ cfg.listen_host, cfg.listen_port, cfg.store_root },
     );
 
     while (true) {
@@ -778,7 +790,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
             stream.close(io);
             continue;
         }
-        conn_group.concurrent(io, serveConnection, .{ gpa, io, stream, cfg.api_token, nv_backend.backend(), &active_conns, &active_sse, &event_hub }) catch |err| {
+        conn_group.concurrent(io, serveConnection, .{ gpa, io, stream, cfg.listen_host, cfg.allowed_hosts, cfg.api_token, nv_backend.backend(), &active_conns, &active_sse, &event_hub }) catch |err| {
             _ = active_conns.fetchSub(1, .monotonic);
             std.log.err("concurrent dispatch failed: {s}", .{@errorName(err)});
             stream.close(io);
@@ -1073,6 +1085,8 @@ pub fn serveConnection(
     gpa: Allocator,
     io: Io,
     stream: Io.net.Stream,
+    listen_host: []const u8,
+    allowed_hosts: []const u8,
     api_token: ?[]const u8,
     backend: Backend,
     active_conns: *std.atomic.Value(usize),
@@ -1128,10 +1142,19 @@ pub fn serveConnection(
             } else if (ascii.eqlIgnoreCase(h.name, "origin")) {
                 req_headers.origin = arena.dupe(u8, h.value) catch return;
             } else if (ascii.eqlIgnoreCase(h.name, "host")) {
+                if (req_headers.host != null) {
+                    req.respond("{\"error\":\"duplicate Host header\"}", .{ .status = .bad_request, .keep_alive = false, .extra_headers = &.{ .{ .name = "content-type", .value = "application/json; charset=utf-8" }, .{ .name = "x-content-type-options", .value = "nosniff" }, .{ .name = "cache-control", .value = "no-store" } } }) catch {};
+                    return;
+                }
                 req_headers.host = arena.dupe(u8, h.value) catch return;
             } else if (ascii.eqlIgnoreCase(h.name, "content-type")) {
                 req_headers.content_type = arena.dupe(u8, h.value) catch return;
             }
+        }
+
+        if (!validRequestHost(req_headers.host, listen_host, allowed_hosts)) {
+            req.respond("{\"error\":\"invalid Host header\"}", .{ .status = .forbidden, .keep_alive = false, .extra_headers = &.{ .{ .name = "content-type", .value = "application/json; charset=utf-8" }, .{ .name = "x-content-type-options", .value = "nosniff" }, .{ .name = "cache-control", .value = "no-store" } } }) catch {};
+            return;
         }
 
         // Handle SSE live-update stream directly without buffering the whole response.
@@ -1263,17 +1286,100 @@ fn getEventsQueryToken(arena: Allocator, target: []const u8) ?[]const u8 {
     return percentDecodeQuery(arena, raw) catch null;
 }
 
+const HostAuthority = struct {
+    name: []const u8,
+    port: ?u16 = null,
+};
+
+fn parseHostAuthority(host: []const u8) ?HostAuthority {
+    if (host.len == 0) return null;
+    const end = if (host[0] == '[')
+        (mem.findScalar(u8, host, ']') orelse return null) + 1
+    else
+        mem.findScalar(u8, host, ':') orelse host.len;
+    const name = host[0..end];
+    if (name.len == 0) return null;
+    if (name[0] == '[') {
+        if (name.len < 3) return null;
+        _ = Io.net.IpAddress.parseIp6(name[1 .. name.len - 1], 0) catch return null;
+    } else {
+        if (name.len > 253) return null;
+        var labels = mem.splitScalar(u8, name, '.');
+        while (labels.next()) |label| {
+            if (label.len == 0 or label.len > 63 or label[0] == '-' or label[label.len - 1] == '-') return null;
+            for (label) |c| {
+                if (!ascii.isAlphanumeric(c) and c != '-') return null;
+            }
+        }
+    }
+    if (end == host.len) return .{ .name = name };
+    if (host[end] != ':' or end + 1 == host.len) return null;
+    for (host[end + 1 ..]) |c| {
+        if (!ascii.isDigit(c)) return null;
+    }
+    const port = std.fmt.parseInt(u16, host[end + 1 ..], 10) catch return null;
+    if (port == 0) return null;
+    return .{ .name = name, .port = port };
+}
+
+/// Extra reverse-proxy authorities must be explicitly configured.
+pub fn validateAllowedHosts(raw: []const u8) bool {
+    if (raw.len == 0) return true;
+    var entries = mem.splitScalar(u8, raw, ',');
+    while (entries.next()) |entry| {
+        _ = parseHostAuthority(mem.trim(u8, entry, " \t")) orelse return false;
+    }
+    return true;
+}
+
+fn validRequestHost(host_opt: ?[]const u8, listen_host: []const u8, allowed_hosts: []const u8) bool {
+    const host = parseHostAuthority(host_opt orelse return false) orelse return false;
+    if (isLoopbackHost(host.name)) return true;
+    // Authenticated non-loopback listeners retain their default direct/LAN access.
+    if (!isLoopbackHost(listen_host) and allowed_hosts.len == 0) return true;
+    var entries = mem.splitScalar(u8, allowed_hosts, ',');
+    while (entries.next()) |entry| {
+        const allowed = parseHostAuthority(mem.trim(u8, entry, " \t")) orelse continue;
+        if (ascii.eqlIgnoreCase(host.name, allowed.name) and
+            (allowed.port == null or allowed.port == host.port)) return true;
+    }
+    return false;
+}
+
+test "loopback Host validation allows only local or configured authorities" {
+    for ([_][]const u8{ "localhost", "127.0.0.1:3579", "[::1]:3579" }) |host| {
+        try std.testing.expect(validRequestHost(host, "127.0.0.1", ""));
+    }
+    const allowed = "mail.example.com, other.example.com:8443";
+    try std.testing.expect(!validRequestHost("mail.example.com", "127.0.0.1", ""));
+    try std.testing.expect(validRequestHost("MAIL.example.com", "127.0.0.1", allowed));
+    try std.testing.expect(validRequestHost("mail.example.com:443", "127.0.0.1", allowed));
+    try std.testing.expect(validRequestHost("other.example.com:8443", "127.0.0.1", allowed));
+    for ([_][]const u8{ "evil.example:3579", "localhost.evil.example", "mail.example.com.evil.example", "mail.example.com:bad", "mail.example.com@evil.example", "mail.example.com\\evil.example", "other.example.com:443", "localhost:bad", "localhost@evil.example" }) |host| {
+        try std.testing.expect(!validRequestHost(host, "127.0.0.1", allowed));
+    }
+    try std.testing.expect(!validRequestHost(null, "127.0.0.1", allowed));
+    try std.testing.expect(validateAllowedHosts(allowed));
+    for ([_][]const u8{ "https://mail.example.com", "*.example.com", "mail.example.com,", "mail.example.com:0", "mail.example.com/path" }) |invalid| {
+        try std.testing.expect(!validateAllowedHosts(invalid));
+    }
+}
+
 fn checkSameOrigin(origin_opt: ?[]const u8, host_opt: ?[]const u8) bool {
     const origin = origin_opt orelse return true; // Non-browser CLI clients omit Origin.
     const host = host_opt orelse return false;
     const scheme_sep = mem.find(u8, origin, "://") orelse return false;
-    if (scheme_sep == 0) return false;
+    if (!mem.eql(u8, origin[0..scheme_sep], "http") and !mem.eql(u8, origin[0..scheme_sep], "https")) return false;
     const rest = origin[scheme_sep + 3 ..];
     const authority_end = mem.findAny(u8, rest, "/?#") orelse rest.len;
     const origin_host = rest[0..authority_end];
-    if (origin_host.len == 0) return false;
+    if (origin_host.len == 0 or authority_end != rest.len) return false;
     if (mem.findScalar(u8, origin_host, '@') != null) return false;
-    return ascii.eqlIgnoreCase(origin_host, host);
+    const origin_authority = parseHostAuthority(origin_host) orelse return false;
+    const request_authority = parseHostAuthority(host) orelse return false;
+    const default_port: u16 = if (mem.eql(u8, origin[0..scheme_sep], "https")) 443 else 80;
+    return ascii.eqlIgnoreCase(origin_authority.name, request_authority.name) and
+        (origin_authority.port orelse default_port) == (request_authority.port orelse default_port);
 }
 
 fn isJsonContentType(ct_opt: ?[]const u8) bool {
@@ -1396,9 +1502,9 @@ const MockBackend = struct {
         return .{ .account = name, .mailboxes = res };
     }
 
-    fn syncStore(_: *anyopaque, arena: Allocator, account: ?[]const u8, queue_only: bool) anyerror![]u8 {
+    fn syncStore(_: *anyopaque, arena: Allocator, account: ?[]const u8, mode: neverest.SyncMode) anyerror![]u8 {
         const name = try resolve(account);
-        return std.fmt.allocPrint(arena, "{{\"synced\":\"{s}\",\"queue_only\":{}}}", .{ name, queue_only });
+        return std.fmt.allocPrint(arena, "{{\"synced\":\"{s}\",\"queue_only\":{}}}", .{ name, mode == .queue_only });
     }
 
     fn listEmails(_: *anyopaque, arena: Allocator, account: ?[]const u8, mailbox: []const u8, limit: usize, offset: usize, query: ?[]const u8, scope: neverest.SearchScope) anyerror!neverest.ListResult {
@@ -1518,7 +1624,7 @@ test "parseRoute handles read, search, write, and queue routes" {
 
     const sync_r = try parseRoute(arena, "/accounts/icloud/sync?queue_only=1", .POST);
     try std.testing.expectEqualStrings("icloud", sync_r.sync.account.?);
-    try std.testing.expect(sync_r.sync.queue_only);
+    try std.testing.expect(sync_r.sync.mode == .queue_only);
 
     const search_all = try parseRoute(arena, "/emails?q=invoice%202026&scope=all", .GET);
     try std.testing.expectEqualStrings("invoice 2026", search_all.list_emails.query.?);
@@ -1706,9 +1812,9 @@ test "dispatch handles HEAD and GET /events with Bearer or query token" {
 
 test "checkSameOrigin rejects userinfo, query/fragment bypasses, and empty scheme" {
     try std.testing.expect(checkSameOrigin("http://127.0.0.1:3579", "127.0.0.1:3579"));
-    try std.testing.expect(checkSameOrigin("http://127.0.0.1:3579/path", "127.0.0.1:3579"));
-    try std.testing.expect(checkSameOrigin("http://127.0.0.1:3579?q=1", "127.0.0.1:3579"));
-    try std.testing.expect(checkSameOrigin("http://127.0.0.1:3579#frag", "127.0.0.1:3579"));
+    try std.testing.expect(!checkSameOrigin("http://127.0.0.1:3579/path", "127.0.0.1:3579"));
+    try std.testing.expect(!checkSameOrigin("http://127.0.0.1:3579?q=1", "127.0.0.1:3579"));
+    try std.testing.expect(!checkSameOrigin("http://127.0.0.1:3579#frag", "127.0.0.1:3579"));
 
     try std.testing.expect(!checkSameOrigin("http://evil@127.0.0.1:3579", "127.0.0.1:3579"));
     try std.testing.expect(!checkSameOrigin("http://127.0.0.1:3579@evil.com", "127.0.0.1:3579"));
@@ -1766,7 +1872,7 @@ test "serveConnection handles HEAD /events, security headers, >64KiB body, and 4
         const server_stream = try listener.accept(io);
         _ = active_conns.fetchAdd(1, .monotonic);
         const th = try std.Thread.spawn(.{}, serveConnection, .{
-            std.testing.allocator, io, server_stream, "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
+            std.testing.allocator, io, server_stream, "127.0.0.1", "", "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
         });
 
         var wbuf: [512]u8 = undefined;
@@ -1793,7 +1899,7 @@ test "serveConnection handles HEAD /events, security headers, >64KiB body, and 4
         const server_stream = try listener.accept(io);
         _ = active_conns.fetchAdd(1, .monotonic);
         const th = try std.Thread.spawn(.{}, serveConnection, .{
-            std.testing.allocator, io, server_stream, "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
+            std.testing.allocator, io, server_stream, "127.0.0.1", "", "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
         });
 
         const filler = try std.testing.allocator.alloc(u8, 70 * 1024);
@@ -1834,7 +1940,7 @@ test "serveConnection handles HEAD /events, security headers, >64KiB body, and 4
         const server_stream = try listener.accept(io);
         _ = active_conns.fetchAdd(1, .monotonic);
         const th = try std.Thread.spawn(.{}, serveConnection, .{
-            std.testing.allocator, io, server_stream, "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
+            std.testing.allocator, io, server_stream, "127.0.0.1", "", "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
         });
 
         var wbuf: [512]u8 = undefined;
@@ -1861,7 +1967,7 @@ test "serveConnection handles HEAD /events, security headers, >64KiB body, and 4
         const server_stream = try listener.accept(io);
         _ = active_conns.fetchAdd(1, .monotonic);
         const th = try std.Thread.spawn(.{}, serveConnection, .{
-            std.testing.allocator, io, server_stream, "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
+            std.testing.allocator, io, server_stream, "127.0.0.1", "", "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
         });
 
         var wbuf: [4096]u8 = undefined;
@@ -1917,7 +2023,7 @@ test "serveConnection releases SSE slot promptly when client disconnects" {
     const server_stream = try listener.accept(io);
     _ = active_conns.fetchAdd(1, .monotonic);
     const th = try std.Thread.spawn(.{}, serveConnection, .{
-        std.testing.allocator, io, server_stream, "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
+        std.testing.allocator, io, server_stream, "127.0.0.1", "", "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
     });
 
     var wbuf: [512]u8 = undefined;

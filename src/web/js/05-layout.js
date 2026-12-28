@@ -16,7 +16,7 @@
     }
     const target = pendingStepEmailTarget;
     pendingStepEmailTarget = null;
-    if (target) selectEmail(target.id, target.account, target.mailbox);
+    if (target && target.id === state.selectedId && target.account === state.selectedAccount && target.mailbox === state.selectedMailbox) selectEmail(target.id, target.account, target.mailbox);
   }
 
   function stepEmail(delta, opts = {}) {
@@ -33,6 +33,9 @@
     if (opts.repeat) {
       cancelAutoRead();
       clearDeleteArm();
+      state.readerReqSeq++;
+      state.currentEmail = null;
+      renderReader();
       state.selectedId = target.id;
       state.selectedAccount = target.account;
       state.selectedMailbox = target.mailbox;

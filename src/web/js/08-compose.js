@@ -182,11 +182,13 @@
   }
 
   function closeComposeModal() {
+    if (state.composeBusy) return;
     flushComposeAutosave();
     $("composeModal").hidden = true;
   }
 
   function openCompose(opts = {}) {
+    if (state.composeBusy) return;
     clearPendingKey();
     setMobileDrawerOpen(false);
     if (state.composeAutosaveTimer) {
@@ -346,35 +348,39 @@
   }
 
   function setComposeBusy(busy) {
+    state.composeBusy = busy;
     $("saveDraftBtn").disabled = busy;
     $("queueSendBtn").disabled = busy;
     $("sendNowBtn").disabled = busy;
   }
 
-  async function cleanupReplacedComposeItem() {
+  async function cleanupReplacedDraft() {
     const oldDraft = state.editingDraft;
-    const oldQ = state.editingQueueHandle;
-    state.editingDraft = null;
-    state.editingQueueHandle = null;
     if (oldDraft) {
       await api(
         `/accounts/${encodeURIComponent(oldDraft.account)}/emails/${oldDraft.id}?mailbox=${encodeURIComponent(oldDraft.mailbox)}`,
         { method: "DELETE" }
       );
+      state.editingDraft = null;
       if (state.currentEmail && state.currentEmail.account === oldDraft.account && state.currentEmail.mailbox === oldDraft.mailbox && state.currentEmail.id === oldDraft.id) {
         state.currentEmail = null;
         renderReader();
       }
     }
-    if (oldQ) {
-      await api(
-        `/accounts/${encodeURIComponent(oldQ.account)}/queue/${encodeURIComponent(oldQ.handle)}`,
-        { method: "DELETE" }
-      );
-    }
+
+  }
+
+  async function cancelReplacedQueuedSend() {
+    const old = state.editingQueueHandle;
+    if (!old) return;
+    await api(`/accounts/${encodeURIComponent(old.account)}/queue/${encodeURIComponent(old.handle)}`, { method: "DELETE" });
+    state.editingQueueHandle = null;
+    state.composeDirty = true;
+    persistComposeAutosave(false);
   }
 
   async function saveDraftFromCompose() {
+    if (state.composeBusy) return;
     const account = $("composeAccount").value;
     const to = $("composeTo").value.trim();
     const cc = $("composeCc").value.trim();
@@ -387,8 +393,10 @@
 
     setComposeBusy(true);
     $("composeHint").textContent = "Saving draft...";
+    let staged = false;
     try {
       await enqueueWrite(async () => {
+        await cancelReplacedQueuedSend();
         await api(`/accounts/${encodeURIComponent(account)}/drafts`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -402,7 +410,8 @@
             references: state.composeReferences,
           }),
         });
-        await cleanupReplacedComposeItem();
+        staged = true;
+        await cleanupReplacedDraft();
       });
       clearComposeAutosave();
       $("composeModal").hidden = true;
@@ -412,6 +421,12 @@
       await loadQueue();
       setStatus(`Draft saved to ${formatAccountName(account)} queue (press q to inspect or Sync to push)`, "ok");
     } catch (err) {
+      if (staged) {
+        clearComposeAutosave();
+        $("composeModal").hidden = true;
+        setStatus("Draft saved; refresh or cleanup failed: " + err.message, "err");
+        return;
+      }
       $("composeHint").textContent = "Save draft failed: " + err.message;
       setStatus("Save draft failed: " + err.message, "err");
     } finally {
@@ -420,6 +435,7 @@
   }
 
   async function submitCompose(syncAfter) {
+    if (state.composeBusy) return;
     const account = $("composeAccount").value;
     const to = $("composeTo").value.trim();
     const cc = $("composeCc").value.trim();
@@ -433,8 +449,10 @@
 
     setComposeBusy(true);
     $("composeHint").textContent = syncAfter ? "Queueing & syncing via SMTP..." : "Queueing email...";
+    let staged = false;
     try {
       await enqueueWrite(async () => {
+        await cancelReplacedQueuedSend();
         await api(`/accounts/${encodeURIComponent(account)}/send`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -448,23 +466,31 @@
             references: state.composeReferences,
           }),
         });
-        await cleanupReplacedComposeItem();
+        staged = true;
+        await cleanupReplacedDraft();
       });
       clearComposeAutosave();
       $("composeModal").hidden = true;
       await loadQueue();
       if (syncAfter) {
-        await api(`/accounts/${encodeURIComponent(account)}/sync`, { method: "POST" });
+        const result = await enqueueWrite(() => api(`/accounts/${encodeURIComponent(account)}/sync?intents_only=1`, { method: "POST" }));
         await loadAccounts();
         await loadMailboxes();
         await loadEmails();
         await loadQueue();
-        setStatus(`Sent via ${formatAccountName(account)}`, "ok");
+        if (result?.ok === true) setStatus(`Send queue processed via ${formatAccountName(account)}`, "ok");
+        else setStatus("Send pending or incomplete; check Queue", "err");
       } else {
         await loadEmails();
         setStatus(`Queued send via ${formatAccountName(account)} (click Sync or q to inspect)`, "ok");
       }
     } catch (err) {
+      if (staged) {
+        clearComposeAutosave();
+        $("composeModal").hidden = true;
+        setStatus("Message queued; send, refresh or cleanup incomplete: " + err.message, "err");
+        return;
+      }
       $("composeHint").textContent = "Send failed: " + err.message;
       setStatus("Send failed: " + err.message, "err");
     } finally {

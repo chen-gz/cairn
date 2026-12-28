@@ -55,6 +55,10 @@
     if (isEditableTarget(e.target)) return;
 
     const k = shortcutKey(e);
+    if (e.repeat && ["d", "e", "r", "s", "*", "S", "A", "u", "c", "R", "f"].includes(k)) {
+      e.preventDefault();
+      return;
+    }
 
     // Helix/Vim `g` chord: `gg` (top), `ge` (bottom)
     if (state.pendingKey === "g") {
@@ -76,6 +80,7 @@
     }
 
     if (k === "g") {
+      e.preventDefault();
       clearPendingKey();
       state.pendingKey = "g";
       state.pendingKeyTimer = setTimeout(clearPendingKey, 600);
@@ -166,7 +171,10 @@
     }
 
     const m = state.currentEmail;
-    if (!m) return;
+    if (!m || m.id !== state.selectedId || m.account !== state.selectedAccount || m.mailbox !== state.selectedMailbox) {
+      if (["d", "e", "r", "s", "*", "R", "f"].includes(k)) e.preventDefault();
+      return;
+    }
 
     if (k === "R") { e.preventDefault(); openReply(m); return; }
     if (k === "f") { e.preventDefault(); openForward(m); return; }
@@ -206,6 +214,43 @@
       flushPendingStepEmail();
     }
   }
+
+  function focusedEmailFrame() {
+    const frame = document.activeElement;
+    return frame && frame.matches("iframe.html-frame") ? frame : null;
+  }
+
+  // WebKit suppresses even parent-installed listeners inside a sandboxed
+  // document without allow-scripts. The native app forwards those keys here.
+  function reportEmailFrameFocus() {
+    const frame = focusedEmailFrame();
+    if (frame && frame.closest("#readerBody")) setFocusedPane(2);
+    const handler = window.webkit?.messageHandlers?.cairnApp;
+    if (handler) handler.postMessage({ action: "emailFrameFocus", focused: Boolean(frame) });
+  }
+
+  window.__cairnHandleEmailFrameKey = (detail) => {
+    const frame = focusedEmailFrame();
+    if (!frame) {
+      reportEmailFrameFocus();
+      return false;
+    }
+    try {
+      const doc = frame.contentDocument;
+      if (!doc || isEditableTarget(doc.activeElement)) return false;
+    } catch { return false; }
+    const event = new KeyboardEvent(detail.type, { ...detail, bubbles: true, cancelable: true });
+    if (detail.type === "keyup") {
+      handleKeyup(event);
+      return true;
+    }
+    handleKeydown(event);
+    return event.defaultPrevented;
+  };
+
+  window.addEventListener("blur", reportEmailFrameFocus);
+  window.addEventListener("focus", reportEmailFrameFocus);
+  document.addEventListener("focusin", reportEmailFrameFocus);
 
   document.addEventListener("keydown", handleKeydown);
   document.addEventListener("keyup", handleKeyup);

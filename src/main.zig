@@ -1,6 +1,14 @@
 const std = @import("std");
 const Io = std.Io;
 const cairn = @import("cairn");
+const token_storage = @import("api_token.zig");
+
+fn extractExecutable(io: Io, dir: Io.Dir, name: []const u8, data: []const u8) !void {
+    const file = try dir.createFile(io, name, .{ .exclusive = true, .permissions = @fromBackingInt(@intCast(0o700)) });
+    defer file.close(io);
+    try file.writeStreamingAll(io, data);
+    try file.setPermissions(io, @fromBackingInt(@intCast(0o700)));
+}
 
 const usage =
     \\Cairn - Zig HTTP REST API & Web UI over Neverest pimdir store
@@ -11,13 +19,18 @@ const usage =
     \\Options:
     \\  --store <path>            Neverest pimdir store root (env: NEVEREST_STORE, default: ~/.local/state/neverest)
     \\  --host <addr>             HTTP listen address (env: HTTP_HOST, default: 127.0.0.1)
+    \\  --allowed-hosts <hosts>    Comma-separated trusted reverse-proxy hosts (env: HTTP_ALLOWED_HOSTS)
     \\  --port <port>             HTTP listen port (env: HTTP_PORT, default: 3579)
     \\  --default-account <name>  Default account when ?account= is omitted (env: DEFAULT_ACCOUNT)
-    \\  --token <token>           Require "Authorization: Bearer <token>" on API routes (env: API_TOKEN)
+    \\  --token <token>           Override the saved API token (env: API_TOKEN)
+    \\  --print-token             Print the effective API token and exit
     \\  --help, -h                Show this help message
     \\
     \\Security:
-    \\  Binding to a non-loopback address without --token / API_TOKEN is refused.
+    \\  By default, reuse or create $XDG_CONFIG_HOME/cairn/api-token
+    \\  (default: ~/.config/cairn/api-token), shared with the macOS App.
+    \\  --token "" disables auth for loopback listeners without reverse-proxy hosts.
+    \\  Non-loopback listeners and explicit reverse-proxy hosts require a token.
     \\  GET /, GET /index.html, and GET /health are exempt from Bearer auth.
     \\  Mutating routes enforce same-origin checks when Origin is present, and JSON
     \\  POST routes require Content-Type: application/json.
@@ -27,7 +40,7 @@ const usage =
     \\  GET    /health                                   Health check
     \\  GET    /events                                   SSE stream for live pimdir.db updates (kqueue/inotify)
     \\  GET    /accounts                                 List accounts and counts
-    \\  POST   /sync?account=<name>&queue_only=0         Run neverest --json sync [--queue-only]
+    \\  POST   /sync?account=<name>&queue_only=0         Run sync (queue_only=1 or intents_only=1 optional)
     \\  GET    /mailboxes?account=<name>                 List mailboxes and counts
     \\  GET    /emails?account=<name>&mailbox=INBOX&limit=20&offset=0&q=<query>&scope=mailbox|account|all|inboxes
     \\  GET    /emails/{id}?account=<name>&mailbox=<mb>  Read full parsed email (?mailbox= required if id spans labels)
@@ -46,6 +59,7 @@ const EnvInput = struct {
     neverest_store: ?[]const u8 = null,
     http_host: ?[]const u8 = null,
     http_port: ?[]const u8 = null,
+    http_allowed_hosts: ?[]const u8 = null,
     default_account: ?[]const u8 = null,
     api_token: ?[]const u8 = null,
     home_dir: ?[]const u8 = null,
@@ -54,6 +68,7 @@ const EnvInput = struct {
 
 const ParsedCli = union(enum) {
     help,
+    print_token: []const u8,
     run: cairn.server.ServerConfig,
 };
 
@@ -62,7 +77,11 @@ const CliError = error{
     InvalidPort,
     UnknownArgument,
     NonLoopbackWithoutToken,
+    InvalidAllowedHosts,
+    AllowedHostsWithoutToken,
     MissingHome,
+    TokenStorageFailed,
+    TokenDisabled,
     OutOfMemory,
 };
 
@@ -78,28 +97,45 @@ fn nonEmpty(opt: ?[]const u8) ?[]const u8 {
     return if (s.len > 0) s else null;
 }
 
+fn resolveApiToken(
+    arena: std.mem.Allocator,
+    io: Io,
+    env: EnvInput,
+    api_token: ?[]const u8,
+    token_explicit: bool,
+    err_detail: *[]const u8,
+) CliError!?[]const u8 {
+    if (api_token != null or token_explicit) return api_token;
+    return token_storage.loadOrCreate(arena, io, env.home_dir orelse "", env.xdg_config_home orelse "") catch |err| {
+        err_detail.* = @errorName(err);
+        return error.TokenStorageFailed;
+    };
+}
+
 fn parseCli(
     arena: std.mem.Allocator,
+    io: Io,
     args: []const []const u8,
     env: EnvInput,
     err_detail: *[]const u8,
 ) CliError!ParsedCli {
     var store_root: ?[]const u8 = nonEmpty(env.neverest_store);
     var listen_host: []const u8 = nonEmpty(env.http_host) orelse "127.0.0.1";
-    var listen_port: u16 = if (env.http_port) |s| blk: {
-        break :blk parsePort(s) catch {
-            err_detail.* = s;
-            return error.InvalidPort;
-        };
-    } else 3579;
+    const env_port = if (env.http_port) |s| parsePort(s) else @as(u16, 3579);
+    var listen_port: u16 = env_port catch 3579;
+    var allowed_hosts: []const u8 = nonEmpty(env.http_allowed_hosts) orelse "";
     var default_account: ?[]const u8 = nonEmpty(env.default_account);
     var api_token: ?[]const u8 = nonEmpty(env.api_token);
+    var token_explicit = false;
+    var print_token = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             return .help;
+        } else if (std.mem.eql(u8, arg, "--print-token")) {
+            print_token = true;
         } else if (std.mem.eql(u8, arg, "--store")) {
             i += 1;
             if (i >= args.len) {
@@ -114,6 +150,13 @@ fn parseCli(
                 return error.MissingFlagValue;
             }
             listen_host = args[i];
+        } else if (std.mem.eql(u8, arg, "--allowed-hosts")) {
+            i += 1;
+            if (i >= args.len) {
+                err_detail.* = arg;
+                return error.MissingFlagValue;
+            }
+            allowed_hosts = args[i];
         } else if (std.mem.eql(u8, arg, "--port")) {
             i += 1;
             if (i >= args.len) {
@@ -138,17 +181,25 @@ fn parseCli(
                 return error.MissingFlagValue;
             }
             api_token = if (args[i].len > 0) args[i] else null;
+            token_explicit = true;
         } else {
             err_detail.* = arg;
             return error.UnknownArgument;
         }
     }
 
-    if (api_token == null and !cairn.server.isLoopbackHost(listen_host)) {
-        err_detail.* = listen_host;
-        return error.NonLoopbackWithoutToken;
+    if (print_token) {
+        const token = try resolveApiToken(arena, io, env, api_token, token_explicit, err_detail);
+        return .{ .print_token = token orelse return error.TokenDisabled };
     }
-
+    _ = env_port catch {
+        err_detail.* = env.http_port.?;
+        return error.InvalidPort;
+    };
+    if (!cairn.server.validateAllowedHosts(allowed_hosts)) {
+        err_detail.* = allowed_hosts;
+        return error.InvalidAllowedHosts;
+    }
     const home_dir = env.home_dir orelse "";
     const xdg_config_home = env.xdg_config_home orelse "";
     const resolved_store = store_root orelse blk: {
@@ -156,9 +207,17 @@ fn parseCli(
         break :blk try std.fmt.allocPrint(arena, "{s}/.local/state/neverest", .{home_dir});
     };
 
+    api_token = try resolveApiToken(arena, io, env, api_token, token_explicit, err_detail);
+    if (api_token == null and allowed_hosts.len > 0) return error.AllowedHostsWithoutToken;
+    if (api_token == null and !cairn.server.isLoopbackHost(listen_host)) {
+        err_detail.* = listen_host;
+        return error.NonLoopbackWithoutToken;
+    }
+
     return .{ .run = .{
         .listen_host = listen_host,
         .listen_port = listen_port,
+        .allowed_hosts = allowed_hosts,
         .store_root = resolved_store,
         .home_dir = home_dir,
         .xdg_config_home = xdg_config_home,
@@ -175,10 +234,11 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
     var err_detail: []const u8 = "";
-    const parsed = parseCli(arena, args, .{
+    const parsed = parseCli(arena, io, args, .{
         .neverest_store = env.get("NEVEREST_STORE"),
         .http_host = env.get("HTTP_HOST"),
         .http_port = env.get("HTTP_PORT"),
+        .http_allowed_hosts = env.get("HTTP_ALLOWED_HOSTS"),
         .default_account = env.get("DEFAULT_ACCOUNT"),
         .api_token = env.get("API_TOKEN"),
         .home_dir = env.get("HOME"),
@@ -197,11 +257,27 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         },
         error.NonLoopbackWithoutToken => {
-            std.log.err("refusing to bind non-loopback host '{s}' without --token / API_TOKEN", .{err_detail});
+            std.log.err("refusing to bind non-loopback host '{s}' without an API token", .{err_detail});
+            std.process.exit(1);
+        },
+        error.InvalidAllowedHosts => {
+            std.log.err("invalid allowed hosts: use comma-separated hostnames or hostname:port authorities", .{});
+            std.process.exit(1);
+        },
+        error.AllowedHostsWithoutToken => {
+            std.log.err("configured reverse-proxy hosts require an API token", .{});
             std.process.exit(1);
         },
         error.MissingHome => {
             std.log.err("HOME is not set; pass --store <path>", .{});
+            std.process.exit(1);
+        },
+        error.TokenStorageFailed => {
+            std.log.err("could not load or create the Cairn API token file ({s}); check XDG_CONFIG_HOME or HOME and token file permissions", .{err_detail});
+            std.process.exit(1);
+        },
+        error.TokenDisabled => {
+            std.log.err("API token authentication is disabled", .{});
             std.process.exit(1);
         },
         error.OutOfMemory => return error.OutOfMemory,
@@ -215,8 +291,34 @@ pub fn main(init: std.process.Init) !void {
             try w.interface.flush();
             return;
         },
+        .print_token => |token| {
+            var buf: [256]u8 = undefined;
+            var w: Io.File.Writer = .init(.stdout(), io, &buf);
+            try w.interface.writeAll(token);
+            try w.interface.writeByte('\n');
+            try w.interface.flush();
+            return;
+        },
         .run => |cfg| {
-            try cairn.server.run(gpa, io, cfg);
+            const temp_root = if (env.get("TMPDIR")) |path|
+                if (std.fs.path.isAbsolute(path)) path else "/tmp"
+            else
+                "/tmp";
+            var random: [16]u8 = undefined;
+            try io.randomSecure(&random);
+            const directory = try std.fmt.allocPrint(arena, "{s}/cairn-tools-{s}", .{
+                temp_root, std.fmt.bytesToHex(random, .lower),
+            });
+            try Io.Dir.createDirAbsolute(io, directory, @fromBackingInt(@intCast(0o700)));
+            defer Io.Dir.cwd().deleteTree(io, directory) catch {};
+            var dir = try Io.Dir.openDirAbsolute(io, directory, .{});
+            defer dir.close(io);
+            try extractExecutable(io, dir, "neverest", @embedFile("embedded_neverest"));
+            try extractExecutable(io, dir, "himalaya", @embedFile("embedded_himalaya"));
+            var embedded_cfg = cfg;
+            embedded_cfg.neverest_bin = try std.fs.path.join(arena, &.{ directory, "neverest" });
+            embedded_cfg.himalaya_bin = try std.fs.path.join(arena, &.{ directory, "himalaya" });
+            try cairn.server.run(gpa, io, embedded_cfg);
         },
     }
 }
@@ -239,7 +341,7 @@ test "parseCli treats empty NEVEREST_STORE as fallback and passes XDG_CONFIG_HOM
     const arena = arena_state.allocator();
 
     var detail: []const u8 = "";
-    const parsed = try parseCli(arena, &.{"cairn"}, .{
+    const parsed = try parseCli(arena, std.testing.io, &.{ "cairn", "--token", "" }, .{
         .neverest_store = "",
         .home_dir = "/tmp/home",
         .xdg_config_home = "/tmp/xdg",
@@ -259,28 +361,126 @@ test "parseCli validates --port, HTTP_PORT, flags, and loopback guard" {
     const arena = arena_state.allocator();
 
     var detail: []const u8 = "";
-    try std.testing.expectError(error.InvalidPort, parseCli(arena, &.{"cairn"}, .{
+    try std.testing.expectError(error.InvalidPort, parseCli(arena, std.testing.io, &.{"cairn"}, .{
         .http_port = "0",
         .home_dir = "/tmp/home",
     }, &detail));
     try std.testing.expectEqualStrings("0", detail);
 
-    try std.testing.expectError(error.InvalidPort, parseCli(arena, &.{ "cairn", "--port", "99999" }, .{
+    try std.testing.expectError(error.InvalidPort, parseCli(arena, std.testing.io, &.{ "cairn", "--port", "99999" }, .{
         .home_dir = "/tmp/home",
     }, &detail));
     try std.testing.expectEqualStrings("99999", detail);
 
-    try std.testing.expectError(error.NonLoopbackWithoutToken, parseCli(arena, &.{ "cairn", "--host", "127.evil.com" }, .{
+    try std.testing.expectError(error.NonLoopbackWithoutToken, parseCli(arena, std.testing.io, &.{ "cairn", "--host", "127.evil.com", "--token", "" }, .{
         .home_dir = "/tmp/home",
     }, &detail));
 
-    const ok_v6 = try parseCli(arena, &.{ "cairn", "--host", "[::1]", "--port", "8080", "--store", "/data/store" }, .{}, &detail);
+    const ok_v6 = try parseCli(arena, std.testing.io, &.{ "cairn", "--host", "[::1]", "--port", "8080", "--store", "/data/store", "--token", "" }, .{}, &detail);
     try std.testing.expect(ok_v6 == .run);
     try std.testing.expectEqualStrings("[::1]", ok_v6.run.listen_host);
     try std.testing.expectEqual(@as(u16, 8080), ok_v6.run.listen_port);
     try std.testing.expectEqualStrings("/data/store", ok_v6.run.store_root);
     try std.testing.expectEqualStrings("", ok_v6.run.xdg_config_home);
 
-    const help_res = try parseCli(arena, &.{ "cairn", "--help" }, .{}, &detail);
+    const help_res = try parseCli(arena, std.testing.io, &.{ "cairn", "--help" }, .{}, &detail);
     try std.testing.expect(help_res == .help);
+}
+
+test "reverse proxy hosts require a token and accept explicit configuration" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var detail: []const u8 = "";
+    try std.testing.expectError(error.AllowedHostsWithoutToken, parseCli(arena, std.testing.io, &.{ "cairn", "--token", "" }, .{ .home_dir = "/tmp/home", .http_allowed_hosts = "mail.example.com" }, &detail));
+    try std.testing.expectError(error.InvalidAllowedHosts, parseCli(arena, std.testing.io, &.{ "cairn", "--allowed-hosts", "https://mail.example.com" }, .{ .home_dir = "/tmp/home", .api_token = "test-token" }, &detail));
+    const parsed = try parseCli(arena, std.testing.io, &.{ "cairn", "--allowed-hosts", "mail.example.com" }, .{ .home_dir = "/tmp/home", .api_token = "test-token", .http_allowed_hosts = "other.example.com" }, &detail);
+    try std.testing.expectEqualStrings("mail.example.com", parsed.run.allowed_hosts);
+}
+
+test "parseCli shares the saved macOS App token and supports explicit overrides" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const xdg = try std.fs.path.join(arena, &.{ home, "custom-config" });
+    const saved = "01234567-89AB-CDEF-0123-456789ABCDEF01234567-89AB-CDEF-0123-456789ABCDEF";
+    try tmp.dir.createDirPath(io, "custom-config/cairn");
+    try tmp.dir.writeFile(io, .{ .sub_path = "custom-config/cairn/api-token", .data = saved ++ "\n" });
+
+    var detail: []const u8 = "";
+    var env: EnvInput = .{ .home_dir = home, .xdg_config_home = xdg, .api_token = "" };
+    const parsed = try parseCli(arena, io, &.{ "cairn", "--allowed-hosts", "mail.example.com" }, env, &detail);
+    try std.testing.expectEqualStrings(saved, parsed.run.api_token.?);
+    const file_stat = try tmp.dir.statFile(io, "custom-config/cairn/api-token", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), file_stat.permissions.toMode() & 0o777);
+
+    const printed = try parseCli(arena, io, &.{ "cairn", "--print-token" }, .{
+        .xdg_config_home = xdg,
+        .http_port = "invalid",
+        .http_allowed_hosts = "https://invalid.example.com",
+    }, &detail);
+    try std.testing.expectEqualStrings(saved, printed.print_token);
+
+    env.api_token = "environment-token";
+    const from_env = try parseCli(arena, io, &.{"cairn"}, env, &detail);
+    try std.testing.expectEqualStrings("environment-token", from_env.run.api_token.?);
+    const from_arg = try parseCli(arena, io, &.{ "cairn", "--token", "explicit-token" }, env, &detail);
+    try std.testing.expectEqualStrings("explicit-token", from_arg.run.api_token.?);
+    const print_env = try parseCli(arena, io, &.{ "cairn", "--print-token" }, env, &detail);
+    try std.testing.expectEqualStrings("environment-token", print_env.print_token);
+    const print_arg = try parseCli(arena, io, &.{ "cairn", "--print-token", "--token", "explicit-token" }, env, &detail);
+    try std.testing.expectEqualStrings("explicit-token", print_arg.print_token);
+    try std.testing.expectError(error.TokenDisabled, parseCli(arena, io, &.{ "cairn", "--print-token", "--token", "" }, env, &detail));
+    const disabled = try parseCli(arena, io, &.{ "cairn", "--token", "" }, env, &detail);
+    try std.testing.expectEqual(@as(?[]const u8, null), disabled.run.api_token);
+    const unchanged = try tmp.dir.readFileAlloc(io, "custom-config/cairn/api-token", arena, .limited(256));
+    try std.testing.expectEqualStrings(saved ++ "\n", unchanged);
+}
+
+test "parseCli creates and reuses a private token in the default XDG location" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var detail: []const u8 = "";
+    const first = try parseCli(arena, io, &.{ "cairn", "--print-token" }, .{ .home_dir = home, .xdg_config_home = "relative" }, &detail);
+    const second = try parseCli(arena, io, &.{"cairn"}, .{ .home_dir = home }, &detail);
+    const token = first.print_token;
+    try std.testing.expectEqual(@as(usize, 64), token.len);
+    try std.testing.expectEqualStrings(token, second.run.api_token.?);
+    const contents = try tmp.dir.readFileAlloc(io, ".config/cairn/api-token", arena, .limited(256));
+    try std.testing.expectEqualStrings(token, contents);
+    const dir_stat = try tmp.dir.statFile(io, ".config/cairn", .{});
+    const file_stat = try tmp.dir.statFile(io, ".config/cairn/api-token", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), dir_stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), file_stat.permissions.toMode() & 0o777);
+}
+
+test "parseCli refuses corrupt or symlinked saved tokens" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const env: EnvInput = .{ .home_dir = home };
+    var detail: []const u8 = "";
+    try tmp.dir.createDirPath(io, ".config/cairn");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/cairn/api-token", .data = "invalid" });
+    try std.testing.expectError(error.TokenStorageFailed, parseCli(arena, io, &.{"cairn"}, env, &detail));
+    try std.testing.expectEqualStrings("InvalidToken", detail);
+    try std.testing.expectError(error.TokenStorageFailed, parseCli(arena, io, &.{ "cairn", "--print-token" }, env, &detail));
+    const contents = try tmp.dir.readFileAlloc(io, ".config/cairn/api-token", arena, .limited(256));
+    try std.testing.expectEqualStrings("invalid", contents);
+    try tmp.dir.deleteFile(io, ".config/cairn/api-token");
+    try tmp.dir.symLink(io, "missing", ".config/cairn/api-token", .{});
+    try std.testing.expectError(error.TokenStorageFailed, parseCli(arena, io, &.{"cairn"}, env, &detail));
 }
