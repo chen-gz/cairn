@@ -637,6 +637,10 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
             }
         } else if action == "emailFrameFocus", let focused = body["focused"] as? Bool {
             emailFrameFocused = focused
+        } else if action == "openEmailLink",
+                  let origin = message.frameInfo.request.url, isLocalURL(origin),
+                  let raw = body["url"] as? String, let url = externalEmailURL(raw) {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -972,8 +976,14 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url {
+            if navigationAction.targetFrame?.isMainFrame == false && url.absoluteString.hasPrefix("about:srcdoc#") {
+                decisionHandler(.allow)
+                return
+            }
             if !isLocalURL(url) {
-                NSWorkspace.shared.open(url)
+                if let external = externalEmailURL(url.absoluteString) {
+                    NSWorkspace.shared.open(external)
+                }
                 decisionHandler(.cancel)
                 return
             }
@@ -987,8 +997,8 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         if let url = navigationAction.request.url {
             if isLocalURL(url) {
                 webView.load(navigationAction.request)
-            } else {
-                NSWorkspace.shared.open(url)
+            } else if let external = externalEmailURL(url.absoluteString) {
+                NSWorkspace.shared.open(external)
             }
         }
         return nil

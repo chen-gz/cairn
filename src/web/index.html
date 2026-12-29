@@ -11,7 +11,7 @@
   } catch {}
 </script>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231e3a8a'/%3E%3Cstop offset='100%25' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Crect x='12' y='6.5' width='8' height='4.8' rx='2.4' fill='%2393c5fd'/%3E%3Crect x='9.5' y='12.6' width='13' height='5.4' rx='2.7' fill='%23e0e7ff'/%3E%3Crect x='6.5' y='19.3' width='19' height='6.2' rx='3.1' fill='%23ffffff'/%3E%3C/svg%3E" />
-<link rel="stylesheet" href="/assets/styles.css?v=3" />
+<link rel="stylesheet" href="/assets/styles.css?v=4" />
 <link rel="stylesheet" href="/assets/mobile.css?v=2" />
 </head>
 <body>
@@ -53,8 +53,12 @@
         <span class="nav-name">All Inboxes</span>
         <span id="allInboxesBadge" class="badge">0</span>
       </button>
+      <div class="pim-nav">
+        <button id="contactsBtn" type="button">Contacts</button>
+        <button id="calendarBtn" type="button">Calendar</button>
+      </div>
     </div>
-    <div class="section-label">Accounts</div>
+    <div class="section-label accounts-heading">Accounts <button id="addAccountBtn" type="button" class="account-add" title="Add account" aria-label="Add account">+</button></div>
     <div id="accounts" class="accounts"></div>
     <div class="section-label">Mailboxes</div>
     <div id="mailboxes" class="mailboxes"></div>
@@ -104,6 +108,34 @@
   <main id="reader" class="pane reader-pane">
     <div class="empty">Select an email to read</div>
   </main>
+</div>
+
+<div id="pimModal" class="modal-backdrop" hidden>
+  <div class="modal pim-modal" role="dialog" aria-modal="true" aria-labelledby="pimTitle">
+    <div class="modal-header">
+      <span id="pimTitle" class="modal-title">Contacts</span>
+      <button id="closePimBtn" type="button">Close</button>
+    </div>
+    <div class="pim-toolbar">
+      <select id="pimCollection" aria-label="Collection"></select>
+      <input id="pimSearch" type="search" placeholder="Search" aria-label="Search records">
+      <select id="pimAccount" aria-label="Account to synchronize"></select>
+      <button id="pimRefreshBtn" type="button" title="Reload local records">Refresh</button>
+      <button id="pimSyncBtn" type="button" class="primary" title="Synchronize all configured sources of this account">Sync account</button>
+    </div>
+    <div id="pimStatus" class="pim-status" role="status" aria-live="polite"></div>
+    <div class="pim-content">
+      <div id="pimItems" class="pim-items" aria-label="Records"></div>
+      <div id="pimDetail" class="pim-detail" aria-live="polite">Select an item.</div>
+    </div>
+    <div class="modal-footer">
+      <span id="pimPage" class="list-meta"></span>
+      <div class="pills">
+        <button id="pimPrevBtn" type="button">Previous</button>
+        <button id="pimNextBtn" type="button">Next</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <div id="queueModal" class="modal-backdrop" hidden>
@@ -165,8 +197,8 @@
       <span id="composeHint" class="list-meta"></span>
       <div class="pills">
         <button id="saveDraftBtn" type="button" title="Save draft locally (Ctrl+S / Cmd+S)">Save Draft</button>
-        <button id="queueSendBtn" type="button">Queue Send</button>
-        <button id="sendNowBtn" class="primary" type="button">Send &amp; Sync</button>
+        <button id="queueSendBtn" type="button" title="Add email to local queue without sending yet (Ctrl+Enter / Cmd+Enter)">Queue Send</button>
+        <button id="sendNowBtn" class="primary" type="button" title="Queue email and immediately send via SMTP">Send &amp; Sync</button>
       </div>
     </div>
   </div>
@@ -268,6 +300,14 @@
     <div class="modal-body">
       <div class="settings-row">
         <div>
+          <div class="settings-label">Accounts</div>
+          <div class="settings-desc">Initialize Gmail or iCloud accounts, or update Keychain app passwords</div>
+        </div>
+        <button id="setupAccountBtn" type="button">Add account</button>
+      </div>
+      <div id="settingsAccountsList" class="settings-accounts-list" hidden></div>
+      <div class="settings-row">
+        <div>
           <div class="settings-label">Theme</div>
           <div class="settings-desc">Choose light, dark, or match your system appearance</div>
         </div>
@@ -298,12 +338,91 @@
   </div>
 </div>
 
+<div id="setupModal" class="modal-backdrop" hidden>
+  <div class="modal setup-modal" role="dialog" aria-modal="true" aria-labelledby="setupTitle">
+    <div class="modal-header">
+      <span id="setupTitle" class="modal-title">Set up email account</span>
+      <button id="closeSetupBtn" type="button">Close</button>
+    </div>
+    <div class="modal-body">
+      <div id="setupPending" class="setup-pending" hidden>
+        <label for="setupPendingAccount">Configured account</label>
+        <div class="setup-pending-row">
+          <select id="setupPendingAccount"></select>
+          <button id="initializeAccountBtn" type="button">Initialize</button>
+        </div>
+      </div>
+      <form id="accountSetupForm" class="setup-form" autocomplete="off">
+        <label for="setupProvider">Provider</label>
+        <select id="setupProvider" required>
+          <option value="gmail">Gmail / Google Workspace</option>
+          <option value="icloud">iCloud Mail</option>
+          <option value="outlook">Outlook / Microsoft 365</option>
+        </select>
+        <div id="setupAuthField" class="setup-form" hidden>
+          <label for="setupAuthMethod">Sign-in method</label>
+          <select id="setupAuthMethod">
+            <option value="password">App password</option>
+            <option value="oauth">OAuth sign-in</option>
+          </select>
+        </div>
+        <label id="setupEmailLabel" for="setupEmail">Email address</label>
+        <input id="setupEmail" type="email" placeholder="you@gmail.com" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+        <div id="setupPasswordField" class="setup-form">
+          <label for="setupPassword">App password</label>
+          <input id="setupPassword" type="password" placeholder="Enter your app password" autocomplete="new-password" required>
+        </div>
+        <div id="setupOAuthField" class="setup-form" hidden>
+          <label for="setupOAuthClientId">OAuth client ID</label>
+          <input id="setupOAuthClientId" type="text" placeholder="Use configured client if blank" autocomplete="off" spellcheck="false">
+          <label for="setupOAuthClientSecret">Client secret (if required)</label>
+          <input id="setupOAuthClientSecret" type="password" placeholder="Use configured secret if blank" autocomplete="off">
+          <span class="setup-description">Register an OAuth client with your provider. Set a custom HTTPS callback in Cairn's config for remote access.</span>
+        </div>
+        <div id="setupSenderField" class="setup-form" hidden>
+          <label for="setupSender">Send as (optional)</label>
+          <input id="setupSender" type="email" placeholder="alias@example.com" autocomplete="off" autocapitalize="none" spellcheck="false">
+          <span class="setup-description">Use an iCloud alias or custom-domain address authorized for sending.</span>
+        </div>
+        <div id="setupPimField" class="setup-pim-field" hidden>
+          <label><input id="setupContacts" type="checkbox"> Sync Contacts</label>
+          <label><input id="setupCalendar" type="checkbox"> Sync Calendar</label>
+        </div>
+        <button id="submitSetupBtn" class="primary setup-submit" type="submit">Connect account</button>
+        <button id="setupOAuthAuthorizeBtn" type="button" class="primary setup-submit" hidden>Open authorization page</button>
+      </form>
+      <div id="setupStatus" class="setup-status" role="status" aria-live="polite"></div>
+    </div>
+  </div>
+</div>
+
+<div id="passwordModal" class="modal-backdrop" hidden>
+  <div class="modal setup-modal" role="dialog" aria-modal="true" aria-labelledby="passwordModalTitle">
+    <div class="modal-header">
+      <span id="passwordModalTitle" class="modal-title">Update app password</span>
+      <button id="closePasswordBtn" type="button">Close</button>
+    </div>
+    <div class="modal-body">
+      <form id="updatePasswordForm" class="setup-form" autocomplete="off">
+        <label for="updatePasswordAccount">Account</label>
+        <input id="updatePasswordAccount" type="text" readonly>
+        <label for="updatePasswordInput">New app password</label>
+        <input id="updatePasswordInput" type="password" placeholder="Enter your new app password" autocomplete="new-password" required>
+        <span id="updatePasswordHint" class="setup-description">Saved directly to your platform credential store (macOS Keychain / Secret Service), never as plaintext.</span>
+        <button id="submitPasswordBtn" class="primary setup-submit" type="submit">Save to Keychain</button>
+        <button id="retryPasswordCheckBtn" type="button" hidden>Retry connection check</button>
+      </form>
+      <div id="updatePasswordStatus" class="setup-status" role="status" aria-live="polite"></div>
+    </div>
+  </div>
+</div>
+
 <div id="undoToast" class="toast" hidden>
   <span id="undoToastMsg" class="toast-msg"></span>
   <button id="undoToastBtn" class="toast-btn">Undo (u)</button>
   <button id="undoToastClose" class="toast-close" title="Dismiss">✕</button>
 </div>
 
-<script src="/assets/app.js?v=7" defer></script>
+<script src="/assets/app.js?v=9" defer></script>
 </body>
 </html>

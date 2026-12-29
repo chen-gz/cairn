@@ -4,7 +4,18 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 
 const mime = @import("mime.zig");
+const account_config = @import("account_config.zig");
+const process_stdin = @import("process_stdin.zig");
 pub const sqlite = @import("sqlite.zig");
+const rfc5322 = @import("rfc5322.zig");
+const toml_util = @import("toml_util.zig");
+
+pub const SendEmailRequest = rfc5322.SendEmailRequest;
+pub const sanitizeHeaderValue = rfc5322.sanitizeHeaderValue;
+pub const buildRfc5322 = rfc5322.buildRfc5322;
+pub const buildRfc5322Draft = rfc5322.buildRfc5322Draft;
+pub const accountConfigValue = toml_util.accountConfigValue;
+pub const parseFromFromToml = toml_util.parseFromFromToml;
 
 pub const max_sqlite_output = sqlite.max_sqlite_output;
 pub const max_object_bytes: usize = 64 * 1024 * 1024; // 64 MiB
@@ -23,9 +34,10 @@ pub const MailboxInfo = struct {
     name: []const u8,
     total: usize,
     unread: usize,
+    role: ?[]const u8 = null,
 };
 
-pub const SyncMode = enum { full, queue_only, intents_only };
+pub const SyncMode = enum { full, queue_only, intents_only, pull_only };
 
 pub const SearchScope = enum {
     mailbox,
@@ -92,16 +104,6 @@ pub const StoreError = error{
     SyncInProgress,
 };
 
-pub const SendEmailRequest = struct {
-    to: []const u8 = "",
-    cc: []const u8 = "",
-    subject: []const u8 = "",
-    body: []const u8 = "",
-    html_body: []const u8 = "",
-    in_reply_to: []const u8 = "",
-    references: []const u8 = "",
-};
-
 pub const QueueEmailResponse = struct {
     account: []const u8,
     row: u64,
@@ -118,326 +120,6 @@ pub const QueueEmailResponse = struct {
     attachments: []const mime.Attachment,
     headers: []const mime.Header,
 };
-
-/// Removes CR/LF characters from header values to prevent RFC 5322 header injection.
-pub fn sanitizeHeaderValue(arena: Allocator, raw: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (raw) |c| {
-        if (c == '\r' or c == '\n' or c == 0) continue;
-        try out.append(arena, c);
-    }
-    const slice = try out.toOwnedSlice(arena);
-    return arena.dupe(u8, mem.trim(u8, slice, " \t"));
-}
-
-fn normalizeCrlf(arena: Allocator, text: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
-        if (text[i] == '\r') {
-            try out.appendSlice(arena, "\r\n");
-            if (i + 1 < text.len and text[i + 1] == '\n') i += 1;
-        } else if (text[i] == '\n') {
-            try out.appendSlice(arena, "\r\n");
-        } else {
-            try out.append(arena, text[i]);
-        }
-    }
-    return out.toOwnedSlice(arena);
-}
-
-/// Builds a standards-compliant RFC 5322 UTF-8 plain-text message ready for `himalaya pimdir message send`.
-pub fn buildRfc5322(arena: Allocator, from: []const u8, req: SendEmailRequest) ![]u8 {
-    return buildRfc5322Impl(arena, from, req, true);
-}
-
-/// Builds an RFC 5322 draft message where `To` is optional.
-pub fn buildRfc5322Draft(arena: Allocator, from: []const u8, req: SendEmailRequest) ![]u8 {
-    return buildRfc5322Impl(arena, from, req, false);
-}
-
-fn encodeBase64Wrapped(arena: Allocator, input: []const u8) ![]u8 {
-    const encoder = std.base64.standard.Encoder;
-    const raw_len = encoder.calcSize(input.len);
-    const raw = try arena.alloc(u8, raw_len);
-    _ = encoder.encode(raw, input);
-    if (raw.len <= 76) return raw;
-    var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(arena, raw.len + (raw.len / 76 + 1) * 2);
-    var i: usize = 0;
-    while (i < raw.len) : (i += 76) {
-        if (i > 0) try out.appendSlice(arena, "\r\n");
-        const end = @min(i + 76, raw.len);
-        try out.appendSlice(arena, raw[i..end]);
-    }
-    return out.toOwnedSlice(arena);
-}
-
-fn pickAlternativeBoundary(arena: Allocator, plain: []const u8, html: []const u8) ![]const u8 {
-    var suffix: usize = 0;
-    while (true) : (suffix += 1) {
-        const b = if (suffix == 0)
-            try arena.dupe(u8, "----=_Cairn_Alt_001")
-        else
-            try std.fmt.allocPrint(arena, "----=_Cairn_Alt_{d}", .{suffix});
-        if (mem.find(u8, plain, b) == null and mem.find(u8, html, b) == null) return b;
-    }
-}
-
-fn buildRfc5322Impl(arena: Allocator, from: []const u8, req: SendEmailRequest, require_to: bool) ![]u8 {
-    const s_from = try sanitizeHeaderValue(arena, from);
-    const s_to = try sanitizeHeaderValue(arena, req.to);
-    const s_cc = try sanitizeHeaderValue(arena, req.cc);
-    const s_subj = try sanitizeHeaderValue(arena, req.subject);
-    const s_irt = try sanitizeHeaderValue(arena, req.in_reply_to);
-    const s_refs = try sanitizeHeaderValue(arena, req.references);
-    if (require_to and s_to.len == 0) return StoreError.InvalidArg;
-
-    var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, try std.fmt.allocPrint(arena, "From: {s}\r\n", .{s_from}));
-    if (s_to.len > 0) {
-        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "To: {s}\r\n", .{s_to}));
-    }
-    if (s_cc.len > 0) {
-        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "Cc: {s}\r\n", .{s_cc}));
-    }
-    try out.appendSlice(arena, try std.fmt.allocPrint(arena, "Subject: {s}\r\n", .{s_subj}));
-    if (s_irt.len > 0) {
-        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "In-Reply-To: {s}\r\n", .{s_irt}));
-    }
-    if (s_refs.len > 0) {
-        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "References: {s}\r\n", .{s_refs}));
-    }
-    try out.appendSlice(arena, "MIME-Version: 1.0\r\n");
-
-    const plain_body = try normalizeCrlf(arena, req.body);
-    if (req.html_body.len > 0) {
-        const html_body = try normalizeCrlf(arena, req.html_body);
-        const boundary = try pickAlternativeBoundary(arena, plain_body, html_body);
-        const b64_plain = try encodeBase64Wrapped(arena, plain_body);
-        const b64_html = try encodeBase64Wrapped(arena, html_body);
-        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "Content-Type: multipart/alternative; boundary=\"{s}\"\r\n\r\n", .{boundary}));
-        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "--{s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{s}\r\n", .{ boundary, b64_plain }));
-        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "--{s}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{s}\r\n--{s}--\r\n", .{ boundary, b64_html, boundary }));
-    } else {
-        try out.appendSlice(arena, "Content-Type: text/plain; charset=utf-8\r\n");
-        try out.appendSlice(arena, "\r\n");
-        try out.appendSlice(arena, plain_body);
-        if (plain_body.len == 0 or !mem.endsWith(u8, plain_body, "\r\n")) {
-            try out.appendSlice(arena, "\r\n");
-        }
-    }
-    return out.toOwnedSlice(arena);
-}
-
-fn stripTomlComment(line: []const u8) []const u8 {
-    var in_double = false;
-    var in_single = false;
-    var escaped = false;
-    for (line, 0..) |c, i| {
-        if (in_double) {
-            if (escaped) {
-                escaped = false;
-            } else if (c == '\\') {
-                escaped = true;
-            } else if (c == '"') {
-                in_double = false;
-            }
-        } else if (in_single) {
-            if (c == '\'') {
-                in_single = false;
-            }
-        } else {
-            if (c == '"') {
-                in_double = true;
-            } else if (c == '\'') {
-                in_single = true;
-            } else if (c == '#') {
-                return mem.trimEnd(u8, line[0..i], " \t\r");
-            }
-        }
-    }
-    return mem.trimEnd(u8, line, " \t\r");
-}
-
-const TomlSliceRem = struct {
-    val: []const u8,
-    rem: []const u8,
-};
-
-fn parseTomlBasicString(arena: Allocator, raw: []const u8) ?TomlSliceRem {
-    if (raw.len < 2 or raw[0] != '"') return null;
-    var out: std.ArrayList(u8) = .empty;
-    var has_escape = false;
-    var i: usize = 1;
-    while (i < raw.len) : (i += 1) {
-        const c = raw[i];
-        if (c == '"') {
-            const val = if (has_escape)
-                out.toOwnedSlice(arena) catch return null
-            else
-                raw[1..i];
-            return .{ .val = val, .rem = raw[i + 1 ..] };
-        }
-        if (c == '\\') {
-            if (!has_escape) {
-                has_escape = true;
-                out.appendSlice(arena, raw[1..i]) catch return null;
-            }
-            i += 1;
-            if (i >= raw.len) return null;
-            const esc: u8 = switch (raw[i]) {
-                '\\' => '\\',
-                '"' => '"',
-                'b' => 0x08,
-                'f' => 0x0c,
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                else => raw[i],
-            };
-            out.append(arena, esc) catch return null;
-        } else if (has_escape) {
-            out.append(arena, c) catch return null;
-        }
-    }
-    return null;
-}
-
-fn parseTomlLiteralString(raw: []const u8) ?TomlSliceRem {
-    if (raw.len < 2 or raw[0] != '\'') return null;
-    const end = mem.findScalarPos(u8, raw, 1, '\'') orelse return null;
-    return .{ .val = raw[1..end], .rem = raw[end + 1 ..] };
-}
-
-fn parseTomlKeySegment(arena: Allocator, raw: []const u8) ?TomlSliceRem {
-    const s = mem.trimStart(u8, raw, " \t");
-    if (s.len == 0) return null;
-    if (s[0] == '"') return parseTomlBasicString(arena, s);
-    if (s[0] == '\'') return parseTomlLiteralString(s);
-    var len: usize = 0;
-    while (len < s.len) : (len += 1) {
-        const c = s[len];
-        const ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-';
-        if (!ok) break;
-    }
-    if (len == 0) return null;
-    return .{ .val = s[0..len], .rem = s[len..] };
-}
-
-fn isAccountsSection(arena: Allocator, line: []const u8, account: []const u8) bool {
-    if (line.len < 3 or line[0] != '[' or line[line.len - 1] != ']') return false;
-    if (line[1] == '[') return false;
-    const inner = mem.trim(u8, line[1 .. line.len - 1], " \t");
-    const seg1 = parseTomlKeySegment(arena, inner) orelse return false;
-    if (!mem.eql(u8, seg1.val, "accounts")) return false;
-    const after_dot_ws = mem.trimStart(u8, seg1.rem, " \t");
-    if (after_dot_ws.len == 0 or after_dot_ws[0] != '.') return false;
-    const seg2 = parseTomlKeySegment(arena, after_dot_ws[1..]) orelse return false;
-    if (mem.trim(u8, seg2.rem, " \t").len != 0) return false;
-    return mem.eql(u8, seg2.val, account);
-}
-
-fn parseTomlStringValue(arena: Allocator, raw: []const u8) ?[]const u8 {
-    const clean = mem.trim(u8, stripTomlComment(raw), " \t\r");
-    if (clean.len == 0) return null;
-    const parsed = if (clean[0] == '"')
-        parseTomlBasicString(arena, clean) orelse return null
-    else if (clean[0] == '\'')
-        parseTomlLiteralString(clean) orelse return null
-    else
-        return null;
-    if (mem.trim(u8, parsed.rem, " \t\r").len != 0) return null;
-    return parsed.val;
-}
-
-fn accountConfigValue(arena: Allocator, toml: []const u8, account: []const u8, table: []const u8, key: []const u8) ?[]const u8 {
-    const section_suffix = std.fmt.allocPrint(arena, ".{s}]", .{table}) catch return null;
-    const dotted_key = std.fmt.allocPrint(arena, "{s}.{s}", .{ table, key }) catch return null;
-    var mode: enum { none, account_section, subtable } = .none;
-    var lines = mem.splitScalar(u8, toml, '\n');
-    while (lines.next()) |raw| {
-        const line = mem.trim(u8, stripTomlComment(raw), " \t\r");
-        if (line.len == 0) continue;
-        if (line[0] == '[') {
-            mode = .none;
-            if (isAccountsSection(arena, line, account)) {
-                mode = .account_section;
-            } else if (mem.endsWith(u8, line, section_suffix)) {
-                const parent = std.fmt.allocPrint(arena, "{s}]", .{line[0 .. line.len - section_suffix.len]}) catch return null;
-                if (isAccountsSection(arena, parent, account)) mode = .subtable;
-            }
-            continue;
-        }
-        if (mode == .none) continue;
-        const eq = mem.findScalar(u8, line, '=') orelse continue;
-        const lhs = mem.trim(u8, line[0..eq], " \t");
-        if (mem.eql(u8, lhs, if (mode == .subtable) key else dotted_key)) {
-            return parseTomlStringValue(arena, line[eq + 1 ..]);
-        }
-    }
-    return null;
-}
-
-fn needsRfc5322Quoting(s: []const u8) bool {
-    for (s) |c| {
-        switch (c) {
-            '(', ')', '<', '>', '@', ',', ';', ':', '\\', '"', '.', '[', ']' => return true,
-            else => if ((c < 0x20 and c != '\t') or c == 0x7f) return true,
-        }
-    }
-    return false;
-}
-
-fn formatDisplayName(arena: Allocator, dn: []const u8) ![]const u8 {
-    if (!needsRfc5322Quoting(dn)) return dn;
-    var out: std.ArrayList(u8) = .empty;
-    try out.append(arena, '"');
-    for (dn) |c| {
-        if (c == '"' or c == '\\') {
-            try out.append(arena, '\\');
-        }
-        try out.append(arena, c);
-    }
-    try out.append(arena, '"');
-    return out.toOwnedSlice(arena);
-}
-
-/// Parses `email` and `display-name` for `[accounts.<account>]` from `~/.config/himalaya/config.toml`.
-pub fn parseFromFromToml(arena: Allocator, toml: []const u8, account: []const u8) ?[]u8 {
-    var in_section = false;
-    var email: ?[]const u8 = null;
-    var display_name: ?[]const u8 = null;
-
-    var lines = mem.splitScalar(u8, toml, '\n');
-    while (lines.next()) |raw_line| {
-        const line = mem.trim(u8, stripTomlComment(raw_line), " \t\r");
-        if (line.len == 0) continue;
-        if (line[0] == '[') {
-            in_section = isAccountsSection(arena, line, account);
-            continue;
-        }
-        if (!in_section) continue;
-        const lhs = parseTomlKeySegment(arena, line) orelse continue;
-        const after_key = mem.trimStart(u8, lhs.rem, " \t");
-        if (after_key.len == 0 or after_key[0] != '=') continue;
-        const val = parseTomlStringValue(arena, after_key[1..]) orelse continue;
-        if (mem.eql(u8, lhs.val, "email")) {
-            email = val;
-        } else if (mem.eql(u8, lhs.val, "display-name")) {
-            display_name = val;
-        }
-    }
-
-    const addr = email orelse return null;
-    if (display_name) |dn| {
-        if (dn.len > 0) {
-            const formatted_dn = formatDisplayName(arena, dn) catch return null;
-            return std.fmt.allocPrint(arena, "{s} <{s}>", .{ formatted_dn, addr }) catch return null;
-        }
-    }
-    return arena.dupe(u8, addr) catch return null;
-}
 
 /// SQL predicate hiding items that already have a pending (non-parked) `move` or `remove`
 /// queued for their `(collection, seq)` so refreshes stay consistent before Sync.
@@ -490,6 +172,7 @@ pub const Store = struct {
     home_dir: []const u8 = "",
     neverest_bin: []const u8 = "neverest",
     himalaya_bin: []const u8 = "himalaya",
+    carillon_bin: []const u8 = "carillon",
     write_mutex: ?*Io.Mutex = null,
     sync_running: ?*std.atomic.Value(bool) = null,
     db_pool: ?*sqlite.Pool = null,
@@ -503,7 +186,7 @@ pub const Store = struct {
         return std.fmt.allocPrint(arena, "{s}/objects/{s}/{s}", .{ self.store_root, hash[0..2], hash });
     }
 
-    fn queryJson(self: Store, arena: Allocator, sql: []const u8) ![]u8 {
+    pub fn queryJson(self: Store, arena: Allocator, sql: []const u8) ![]u8 {
         const db = try self.dbPath(arena);
         return sqlite.queryJson(self.db_pool, self.io, arena, db, sql) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -522,6 +205,11 @@ pub const Store = struct {
     };
 
     pub fn listAccounts(self: Store, arena: Allocator) ![]AccountInfo {
+        const path = try self.dbPath(arena);
+        _ = Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return &.{},
+            else => return err,
+        };
         const sql =
             \\SELECT c.account AS account,
             \\       count(DISTINCT c.id) AS mailboxes,
@@ -582,6 +270,7 @@ pub const Store = struct {
         name: []const u8,
         total: usize,
         unread: usize,
+        role: ?[]const u8 = null,
     };
 
     pub fn listMailboxes(self: Store, arena: Allocator, account_name: ?[]const u8) !struct {
@@ -590,17 +279,19 @@ pub const Store = struct {
     } {
         const account = try self.resolveAccount(arena, account_name);
         const q_acc = try sqlQuote(arena, account);
+        const role_column: []const u8 = if (try self.hasCollectionRoles(arena)) "c.role" else "NULL";
         const sql = try std.fmt.allocPrint(
             arena,
             \\SELECT c.id AS id,
             \\       c.name AS name,
+            \\       {s} AS role,
             \\       (SELECT count(*) FROM items i WHERE i.collection = c.id AND i.deleted = 0 AND {s}) AS total,
             \\       (SELECT count(*) FROM items i WHERE i.collection = c.id AND i.deleted = 0 AND {s} AND {s}) AS unread
             \\FROM collections c
             \\WHERE c.kind = 'message/rfc822' AND c.account = {s} AND {s}
             \\ORDER BY c.name;
         ,
-            .{ visible_item_sql, effective_unread_sql, visible_item_sql, q_acc, visible_collection_sql },
+            .{ role_column, visible_item_sql, effective_unread_sql, visible_item_sql, q_acc, visible_collection_sql },
         );
         const json = try self.queryJson(arena, sql);
         const rows = try std.json.parseFromSliceLeaky([]RawMailboxRow, arena, json, .{
@@ -608,12 +299,28 @@ pub const Store = struct {
             .allocate = .alloc_always,
         });
         const out = try arena.alloc(MailboxInfo, rows.len);
+        const files = self.configFiles(arena, "himalaya") catch null;
+        const roles = [_][]const u8{ "inbox", "sent", "drafts", "trash", "archive", "junk" };
+        var aliases: [roles.len]?[]const u8 = @splat(null);
+        if (files) |cfg| {
+            for (roles, 0..) |role, i| aliases[i] = self.configValue(arena, cfg, account, "mailbox.alias", role) catch null;
+        }
         for (rows, 0..) |r, i| {
             out[i] = .{
                 .name = r.name,
                 .total = r.total,
                 .unread = r.unread,
+                .role = r.role,
             };
+            if (r.role != null) continue;
+            for (roles, aliases) |role, alias| {
+                if (alias) |value| {
+                    if (mem.eql(u8, r.id, value) or std.ascii.eqlIgnoreCase(r.name, value)) {
+                        out[i].role = role;
+                        break;
+                    }
+                }
+            }
         }
         return .{ .account = account, .mailboxes = out };
     }
@@ -639,6 +346,31 @@ pub const Store = struct {
         keywords: []const u8 = "",
         pending_flags: ?[]const u8 = null,
     };
+
+    fn hasCollectionRoles(self: Store, arena: Allocator) !bool {
+        const json = try self.queryJson(arena, "SELECT name FROM pragma_table_info('collections') WHERE name = 'role'");
+        const columns = try std.json.parseFromSliceLeaky([]struct { name: []const u8 }, arena, json, .{});
+        return columns.len != 0;
+    }
+
+    fn inboxPredicate(self: Store, arena: Allocator) ![]u8 {
+        var predicate: std.ArrayList(u8) = .empty;
+        try predicate.appendSlice(arena, "(upper(c.name) = 'INBOX'");
+        if (try self.hasCollectionRoles(arena)) try predicate.appendSlice(arena, " OR c.role = 'inbox'");
+        const files = self.configFiles(arena, "himalaya") catch null;
+        if (files) |cfg| {
+            const accounts = try self.listAccountNames(arena);
+            for (accounts) |row| {
+                const alias = (try self.configValue(arena, cfg, row.account, "mailbox.alias", "inbox")) orelse continue;
+                const quoted_alias = try sqlQuote(arena, alias);
+                try predicate.appendSlice(arena, try std.fmt.allocPrint(arena, " OR (c.account = {s} AND (c.id = {s} OR c.name = {s}))", .{
+                    try sqlQuote(arena, row.account), quoted_alias, quoted_alias,
+                }));
+            }
+        }
+        try predicate.append(arena, ')');
+        return predicate.items;
+    }
 
     pub fn listEmails(
         self: Store,
@@ -668,7 +400,8 @@ pub const Store = struct {
         try where.appendSlice(arena, visible_item_sql);
 
         if (scope == .inboxes) {
-            try where.appendSlice(arena, " AND upper(c.name) = 'INBOX'");
+            try where.appendSlice(arena, " AND ");
+            try where.appendSlice(arena, try self.inboxPredicate(arena));
         } else if (scope != .all) {
             const q_acc = try sqlQuote(arena, account_label);
             const clause = try std.fmt.allocPrint(arena, " AND c.account = {s}", .{q_acc});
@@ -883,27 +616,27 @@ pub const Store = struct {
         exit_code: u8,
     };
 
-    fn configFile(self: Store, arena: Allocator, tool: []const u8) ![]const u8 {
-        if (self.xdg_config_home.len > 0) {
-            const path = try std.fmt.allocPrint(arena, "{s}/{s}/config.toml", .{ self.xdg_config_home, tool });
-            if (Io.Dir.cwd().statFile(self.io, path, .{})) |_| {
-                return path;
-            } else |err| switch (err) {
-                error.FileNotFound => {},
-                else => return StoreError.StoreConfigMismatch,
-            }
-        }
-        if (self.home_dir.len == 0) return StoreError.StoreConfigMismatch;
-        return std.fmt.allocPrint(arena, "{s}/.config/{s}/config.toml", .{ self.home_dir, tool });
+    pub fn configFiles(self: Store, arena: Allocator, tool: []const u8) !account_config.Files {
+        return account_config.locate(arena, self.io, self.home_dir, self.xdg_config_home, tool) catch return StoreError.StoreConfigMismatch;
     }
 
-    fn validateStoreConfig(self: Store, arena: Allocator, config: []const u8, account: []const u8, tool: []const u8) !void {
-        const toml = Io.Dir.cwd().readFileAlloc(self.io, config, arena, .limited(1024 * 1024)) catch return StoreError.StoreConfigMismatch;
+    pub fn configValue(self: Store, arena: Allocator, files: account_config.Files, account: []const u8, table: []const u8, key: []const u8) !?[]const u8 {
+        // Later -c files override the base configuration.
+        for ([_]?[]const u8{ files.managed, files.base }) |path| {
+            if (path) |value| {
+                const toml = Io.Dir.cwd().readFileAlloc(self.io, value, arena, .limited(account_config.max_config_bytes)) catch return StoreError.StoreConfigMismatch;
+                if (accountConfigValue(arena, toml, account, table, key)) |found| return found;
+            }
+        }
+        return null;
+    }
+
+    pub fn validateStoreConfig(self: Store, arena: Allocator, config: account_config.Files, account: []const u8, tool: []const u8) !void {
         const is_neverest = mem.eql(u8, tool, "neverest");
         const table = if (is_neverest) "store" else "pimdir";
-        const root = accountConfigValue(arena, toml, account, table, "root") orelse return StoreError.StoreConfigMismatch;
+        const root = (try self.configValue(arena, config, account, table, "root")) orelse return StoreError.StoreConfigMismatch;
         if (!is_neverest) {
-            const configured = accountConfigValue(arena, toml, account, table, "account") orelse return StoreError.StoreConfigMismatch;
+            const configured = (try self.configValue(arena, config, account, table, "account")) orelse return StoreError.StoreConfigMismatch;
             if (!mem.eql(u8, configured, account)) return StoreError.StoreConfigMismatch;
         }
         const expanded = if (mem.startsWith(u8, root, "~/") and self.home_dir.len > 0)
@@ -917,6 +650,18 @@ pub const Store = struct {
     }
 
     pub fn sync(self: Store, arena: Allocator, account_name: ?[]const u8, mode: SyncMode) ![]u8 {
+        return self.syncInternal(arena, account_name, mode, false);
+    }
+
+    /// Explicitly synchronize a configured account, including one that has
+    /// only calendar or contact sources and has not been initialized yet.
+    pub fn syncPimAccount(self: Store, arena: Allocator, account: []const u8) ![]u8 {
+        if (account.len == 0 or account[0] == '-') return StoreError.InvalidArg;
+        return self.syncInternal(arena, account, .full, true);
+    }
+
+    fn syncInternal(self: Store, arena: Allocator, account_name: ?[]const u8, mode: SyncMode, initialize: bool) ![]u8 {
+        if (mode == .pull_only and (account_name == null or initialize)) return StoreError.InvalidArg;
         if (self.sync_running) |running| {
             if (running.swap(true, .acq_rel)) return StoreError.SyncInProgress;
         }
@@ -927,9 +672,9 @@ pub const Store = struct {
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.append(arena, self.neverest_bin);
         try argv.append(arena, "--json");
-        const config = try self.configFile(arena, "neverest");
+        const config = try self.configFiles(arena, "neverest");
         const accounts = if (account_name) |acc| blk: {
-            const resolved = try self.resolveAccount(arena, acc);
+            const resolved = if (initialize) acc else try self.resolveAccount(arena, acc);
             break :blk try arena.dupe([]const u8, &.{resolved});
         } else blk: {
             const rows = try self.listAccountNames(arena);
@@ -943,15 +688,38 @@ pub const Store = struct {
             try argv.appendSlice(arena, &.{ "-a", account });
         }
         try argv.append(arena, "sync");
+        if (initialize) try argv.append(arena, "--init");
         switch (mode) {
             // Full sync performs Neverest's automatic three-way merge.
             // Unmergeable conflicts remain recorded by the engine.
             .full => {},
             .queue_only => try argv.append(arena, "--queue-only"),
             .intents_only => try argv.append(arena, "--intents-only"),
+            .pull_only => {
+                // The patched Neverest skips the entire shared queue and all
+                // remote writes. Limit automatic receiving to the mail inbox,
+                // including the localized Graph collection configured by Cairn.
+                const account = accounts[0];
+                const inbox = try self.resolveInboxCollection(arena, account);
+                try argv.append(arena, "--pull-only");
+                // Neverest's CLI filters compare the source's wire IDs,
+                // while the store prefixes each ID with account and source.
+                var collection: []const u8 = "INBOX";
+                const prefix = try std.fmt.allocPrint(arena, "{s}/", .{account});
+                if (mem.startsWith(u8, inbox, prefix)) {
+                    const rest = inbox[prefix.len..];
+                    if (mem.findScalar(u8, rest, '/')) |separator| {
+                        if (separator > 0) {
+                            collection = rest[separator + 1 ..];
+                            try argv.appendSlice(arena, &.{ "--source", rest[0..separator] });
+                        }
+                    }
+                }
+                try argv.appendSlice(arena, &.{ "--include-collection", collection, "--download-order", "newest" });
+            },
         }
 
-        try argv.appendSlice(arena, &.{ "-c", config });
+        try config.appendArgs(arena, &argv);
         const res = try std.process.run(arena, self.io, .{
             .argv = argv.items,
             .stdout_limit = .limited(max_sync_output),
@@ -971,9 +739,9 @@ pub const Store = struct {
         try argv.append(arena, "--json");
         try argv.append(arena, "-a");
         try argv.append(arena, account);
-        const config = try self.configFile(arena, "himalaya");
+        const config = try self.configFiles(arena, "himalaya");
         try self.validateStoreConfig(arena, config, account, "himalaya");
-        try argv.appendSlice(arena, &.{ "-c", config });
+        try config.appendArgs(arena, &argv);
         try argv.appendSlice(arena, sub_args);
 
         const res = try std.process.run(arena, self.io, .{
@@ -1009,6 +777,16 @@ pub const Store = struct {
         id: []const u8,
     };
 
+    fn resolveInboxCollection(self: Store, arena: Allocator, account: []const u8) ![]const u8 {
+        if (try self.hasCollectionRoles(arena)) {
+            const sql = try std.fmt.allocPrint(arena, "SELECT id FROM collections WHERE kind = 'message/rfc822' AND account = {s} AND role = 'inbox' LIMIT 1", .{try sqlQuote(arena, account)});
+            const json = try self.queryJson(arena, sql);
+            const rows = try std.json.parseFromSliceLeaky([]RawCollectionIdRow, arena, json, .{});
+            if (rows.len != 0) return rows[0].id;
+        }
+        return self.resolveCollectionId(arena, account, "INBOX");
+    }
+
     /// Resolves a logical mailbox name (e.g. `[Gmail]/All Mail`) to its pimdir `collections.id`
     /// (e.g. `gmail/imap/[Gmail]/All Mail`), which `himalaya` requires.
     /// Falls back to `mailbox` verbatim if no row matches (so role aliases still work).
@@ -1029,6 +807,11 @@ pub const Store = struct {
             .allocate = .alloc_always,
         });
         if (rows.len > 0) return rows[0].id;
+        // Standard roles are also valid destinations when a provider gives
+        // its folders localized display names.
+        const role = try std.ascii.allocLowerString(arena, mailbox);
+        const files = self.configFiles(arena, "himalaya") catch return mailbox;
+        if (try self.configValue(arena, files, account, "mailbox.alias", role)) |alias| return alias;
         return mailbox;
     }
 
@@ -1500,59 +1283,18 @@ pub const Store = struct {
         timeout: Io.Timeout,
         log_errors: bool,
     ) ![]u8 {
-        var child = try std.process.spawn(self.io, .{
-            .argv = argv,
-            .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .pipe,
-        });
-        defer child.kill(self.io);
-
-        if (child.stdin) |stdin_file| {
-            errdefer {
-                stdin_file.close(self.io);
-                child.stdin = null;
-            }
-            try stdin_file.writeStreamingAll(self.io, input);
-            stdin_file.close(self.io);
-            child.stdin = null;
-        }
-
-        const output_limit: usize = 1024 * 1024;
-        var multi_reader_buffer: Io.File.MultiReader.Buffer(2) = undefined;
-        var multi_reader: Io.File.MultiReader = undefined;
-        multi_reader.init(arena, self.io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-        defer multi_reader.deinit();
-
-        const stdout_reader = multi_reader.reader(0);
-        const stderr_reader = multi_reader.reader(1);
-        const deadline = timeout.toDeadline(self.io);
-
-        while (multi_reader.fill(64, deadline)) |_| {
-            if (stdout_reader.buffered().len > output_limit) return error.StreamTooLong;
-            if (stderr_reader.buffered().len > output_limit) return error.StreamTooLong;
-        } else |err| switch (err) {
-            error.EndOfStream => {},
-            else => |e| return e,
-        }
-
-        try multi_reader.checkAnyError();
-
-        const term = try child.wait(self.io);
-        const stdout = try multi_reader.toOwnedSlice(0);
-        const stderr = try multi_reader.toOwnedSlice(1);
-
-        const exit_code: u8 = switch (term) {
+        const result = try process_stdin.run(arena, self.io, argv, input, timeout);
+        const exit_code: u8 = switch (result.term) {
             .exited => |c| c,
             else => 255,
         };
         if (exit_code != 0) {
             if (log_errors) {
-                std.log.err("himalaya {s} failed (exit {d}): stderr={s} stdout={s}", .{ op_name, exit_code, stderr, stdout });
+                std.log.err("himalaya {s} failed (exit {d}): stderr={s} stdout={s}", .{ op_name, exit_code, result.stderr, result.stdout });
             }
             return StoreError.HimalayaFailed;
         }
-        const trimmed = mem.trim(u8, stdout, " \t\r\n");
+        const trimmed = mem.trim(u8, result.stdout, " \t\r\n");
         if (trimmed.len == 0) {
             return std.fmt.allocPrint(arena, "{{\"ok\":true,\"exit_code\":0}}", .{});
         }
@@ -1580,18 +1322,12 @@ pub const Store = struct {
     }
 
     pub fn readFromHeader(self: Store, arena: Allocator, home: []const u8, account: []const u8) ![]u8 {
-        if (self.xdg_config_home.len > 0) {
-            const xdg_path = try std.fmt.allocPrint(arena, "{s}/himalaya/config.toml", .{self.xdg_config_home});
-            if (Io.Dir.cwd().readFileAlloc(self.io, xdg_path, arena, .limited(1024 * 1024))) |toml| {
-                return parseFromFromToml(arena, toml, account) orelse StoreError.SendConfigMissing;
-            } else |_| {}
-        }
-        if (home.len > 0) {
-            const cfg_path = try std.fmt.allocPrint(arena, "{s}/.config/himalaya/config.toml", .{home});
-            const toml = Io.Dir.cwd().readFileAlloc(self.io, cfg_path, arena, .limited(1024 * 1024)) catch {
-                return StoreError.SendConfigMissing;
-            };
-            return parseFromFromToml(arena, toml, account) orelse StoreError.SendConfigMissing;
+        const files = account_config.locate(arena, self.io, home, self.xdg_config_home, "himalaya") catch return StoreError.SendConfigMissing;
+        for ([_]?[]const u8{ files.managed, files.base }) |path| {
+            if (path) |value| {
+                const toml = Io.Dir.cwd().readFileAlloc(self.io, value, arena, .limited(account_config.max_config_bytes)) catch return StoreError.SendConfigMissing;
+                if (parseFromFromToml(arena, toml, account)) |sender| return sender;
+            }
         }
         return StoreError.SendConfigMissing;
     }
@@ -1610,15 +1346,14 @@ pub const Store = struct {
 
         const account = try self.resolveAccount(arena, account_name);
         const from = try self.readFromHeader(arena, home, account);
-        const config = try self.configFile(arena, "himalaya");
+        const config = try self.configFiles(arena, "himalaya");
         try self.validateStoreConfig(arena, config, account, "himalaya");
         const raw_msg = try buildRfc5322(arena, from, req);
-        return self.runHimalayaWithStdin(
-            arena,
-            &.{ self.himalaya_bin, "--json", "-a", account, "-c", config, "pimdir", "message", "send" },
-            raw_msg,
-            "send",
-        );
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{ self.himalaya_bin, "--json", "-a", account });
+        try config.appendArgs(arena, &argv);
+        try argv.appendSlice(arena, &.{ "pimdir", "message", "send" });
+        return self.runHimalayaWithStdin(arena, argv.items, raw_msg, "send");
     }
 
     /// Stages a draft email into the account's Drafts mailbox via `himalaya pimdir message add -f draft`.
@@ -1635,15 +1370,14 @@ pub const Store = struct {
         const account = try self.resolveAccount(arena, account_name);
         const drafts_col = try self.resolveDraftsCollectionId(arena, account);
         const from = try self.readFromHeader(arena, home, account);
-        const config = try self.configFile(arena, "himalaya");
+        const config = try self.configFiles(arena, "himalaya");
         try self.validateStoreConfig(arena, config, account, "himalaya");
         const raw_msg = try buildRfc5322Draft(arena, from, req);
-        return self.runHimalayaWithStdin(
-            arena,
-            &.{ self.himalaya_bin, "--json", "-a", account, "-c", config, "pimdir", "message", "add", "-m", drafts_col, "-f", "draft" },
-            raw_msg,
-            "save-draft",
-        );
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{ self.himalaya_bin, "--json", "-a", account });
+        try config.appendArgs(arena, &argv);
+        try argv.appendSlice(arena, &.{ "pimdir", "message", "add", "-m", drafts_col, "-f", "draft" });
+        return self.runHimalayaWithStdin(arena, argv.items, raw_msg, "save-draft");
     }
 };
 
@@ -1787,54 +1521,6 @@ test "decodeFlags and hasSeenFlag map pimdir marks bitmask and keywords" {
     try std.testing.expectEqualStrings("no flag change", try Store.formatFlagDiff(arena, &.{"\\Seen"}, &.{"\\Seen"}));
 }
 
-test "buildRfc5322 sanitizes header injection and parses himalaya TOML From" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const toml =
-        \\[accounts.gmail]
-        \\email = "alice@gmail.com"
-        \\display-name = "Alice"
-        \\
-        \\[accounts.icloud]
-        \\email = "alice@example.com"
-    ;
-    try std.testing.expectEqualStrings("Alice <alice@gmail.com>", parseFromFromToml(arena, toml, "gmail").?);
-    try std.testing.expectEqualStrings("alice@example.com", parseFromFromToml(arena, toml, "icloud").?);
-    try std.testing.expect(parseFromFromToml(arena, toml, "missing") == null);
-
-    const msg = try buildRfc5322(arena, "Alice <alice@gmail.com>", .{
-        .to = "bob@example.com\r\nBcc: evil@attacker.com",
-        .subject = "Re: Hello",
-        .in_reply_to = "<123@example.com>",
-        .body = "Line 1\nLine 2",
-    });
-    try std.testing.expect(mem.find(u8, msg, "\r\nBcc:") == null);
-    try std.testing.expect(mem.find(u8, msg, "In-Reply-To: <123@example.com>\r\n") != null);
-    try std.testing.expect(mem.endsWith(u8, msg, "\r\n\r\nLine 1\r\nLine 2\r\n"));
-
-    // Drafts allow omitting `To`.
-    const draft = try buildRfc5322Draft(arena, "Alice <alice@gmail.com>", .{
-        .subject = "WIP",
-        .body = "draft text",
-    });
-    try std.testing.expect(mem.find(u8, draft, "To:") == null);
-
-    // Providing html_body produces a standards-compliant multipart/alternative message.
-    const mp = try buildRfc5322(arena, "Alice <alice@gmail.com>", .{
-        .to = "bob@example.com",
-        .subject = "Fwd: Order",
-        .body = "FYI\n----=_Cairn_Alt_001\n你好",
-        .html_body = "<html><body><p>FYI</p><div><strong>Order #123 你好</strong></div></body></html>",
-    });
-    try std.testing.expect(mem.find(u8, mp, "Content-Type: multipart/alternative; boundary=\"----=_Cairn_Alt_1\"") != null);
-    const parsed_mp = try mime.parseEmail(arena, mp);
-    try std.testing.expectEqualStrings("FYI\r\n----=_Cairn_Alt_001\r\n你好", parsed_mp.text_body.?);
-    try std.testing.expectEqualStrings("<html><body><p>FYI</p><div><strong>Order #123 你好</strong></div></body></html>", parsed_mp.html_body.?);
-    try std.testing.expect(mem.find(u8, draft, "Subject: WIP\r\n") != null);
-}
-
 test "parseQueueRowId and queue details for submit and append" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1860,52 +1546,6 @@ test "parseQueueRowId and queue details for submit and append" {
         .payload = "{}",
     });
     try std.testing.expectEqualStrings("Save to Drafts", app_detail);
-}
-
-test "parseFromFromToml supports quoted section keys, inline comments, literal strings, and RFC 5322 display-name quoting" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const toml =
-        \\# global comment
-        \\[accounts."me@example.com"] # primary personal
-        \\email = "me@example.com" # login address
-        \\display-name = "Doe, John" # comma requires RFC 5322 quoting
-        \\
-        \\[accounts.'work@example.com'] # literal single-quoted section
-        \\email = 'work@example.com' # literal string
-        \\"display-name" = "Alice \"Ali\" \\ Team (Ops) #1" # hash inside quotes kept
-        \\
-        \\[accounts.plain]
-        \\email = "plain@example.com"
-        \\display-name = "Alice Smith"
-        \\
-        \\[accounts.plain.backend] # subsection must not leak into accounts.plain
-        \\email = "wrong@example.com"
-        \\
-        \\[accounts."hash#key"]
-        \\email = "hash@example.com"
-        \\display-name = 'Dr. Jane <Support>' # specials require quoting
-    ;
-
-    try std.testing.expectEqualStrings(
-        "\"Doe, John\" <me@example.com>",
-        parseFromFromToml(arena, toml, "me@example.com").?,
-    );
-    try std.testing.expectEqualStrings(
-        "\"Alice \\\"Ali\\\" \\\\ Team (Ops) #1\" <work@example.com>",
-        parseFromFromToml(arena, toml, "work@example.com").?,
-    );
-    try std.testing.expectEqualStrings(
-        "Alice Smith <plain@example.com>",
-        parseFromFromToml(arena, toml, "plain").?,
-    );
-    try std.testing.expectEqualStrings(
-        "\"Dr. Jane <Support>\" <hash@example.com>",
-        parseFromFromToml(arena, toml, "hash#key").?,
-    );
-    try std.testing.expect(parseFromFromToml(arena, toml, "plain.backend") == null);
 }
 
 test "readFromHeader guards empty paths and honors xdg_config_home precedence" {
@@ -2084,6 +1724,20 @@ test "getEmail enforces not_dup_shadow_sql and maps missing object to BodyNotHyd
     const res = try store.listEmails(arena, null, "INBOX", 20, 0, null, .inboxes);
     try std.testing.expectEqual(@as(usize, 1), res.total);
     try std.testing.expectEqual(@as(usize, 0), res.unread);
+
+    // Graph folders can have localized names. The configured inbox alias
+    // identifies the same collection and preserves the pending unread count.
+    try sqlite.seedTestDatabase(arena, db_path, "UPDATE collections SET name = '收件箱' WHERE id = 'work:custom:in';");
+    try tmp.dir.createDirPath(io, "himalaya");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "himalaya/config.toml",
+        .data = "[accounts.work]\nmailbox.alias.inbox = \"work:custom:in\"\n",
+    });
+    var localized_store = store;
+    localized_store.xdg_config_home = tmp_path;
+    const localized = try localized_store.listEmails(arena, null, "INBOX", 20, 0, null, .inboxes);
+    try std.testing.expectEqual(@as(usize, 1), localized.total);
+    try std.testing.expectEqual(@as(usize, 0), localized.unread);
 }
 
 test "Gmail Important mailbox is hidden across accounts, mailboxes, listEmails, and getEmail" {

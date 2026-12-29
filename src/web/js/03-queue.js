@@ -8,6 +8,11 @@
     if (targetAccounts.length === 0) {
       state.queue = { actions: [], parked: [], unpushed: [], errors: [], refused: [] };
       $("queueCount").textContent = "0";
+      const qBtn = $("queueBtn");
+      if (qBtn) {
+        qBtn.classList?.remove("has-issues");
+        qBtn.title = "Pending local queue (q)";
+      }
       return;
     }
     try {
@@ -38,13 +43,29 @@
       const qChanged = prevSig !== nextSig;
       state.queue = merged;
       const count = merged.actions.length + merged.parked.length + merged.unpushed.length;
+      const issueCount = merged.parked.length + merged.refused.length + merged.errors.length;
       $("queueCount").textContent = String(count);
+      const qBtn = $("queueBtn");
+      if (qBtn) {
+        qBtn.classList?.toggle("has-issues", issueCount > 0);
+        const parts = [];
+        if (merged.actions.length) parts.push(`${merged.actions.length} queued`);
+        if (merged.parked.length) parts.push(`${merged.parked.length} parked`);
+        if (merged.refused.length) parts.push(`${merged.refused.length} refused`);
+        if (merged.errors.length) parts.push(`${merged.errors.length} error(s)`);
+        qBtn.title = parts.length ? `Queue (q): ${parts.join(", ")}` : "Pending local queue (q)";
+      }
       if (qChanged && state.emails.length > 0) renderEmailList();
       if (qChanged && !$("queueModal").hidden) renderQueueModal();
     } catch (err) {
       if (isLatest()) {
         state.queue = { actions: [], parked: [], unpushed: [], refused: [], errors: [{ error: err.message, subject: "Unable to load queue" }] };
         $("queueCount").textContent = "?";
+        const qBtn = $("queueBtn");
+        if (qBtn) {
+          qBtn.classList?.add("has-issues");
+          qBtn.title = `Queue (q): unable to load (${err.message})`;
+        }
         if (!$("queueModal").hidden) renderQueueModal();
       }
     }

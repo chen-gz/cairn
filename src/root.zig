@@ -5,6 +5,10 @@ pub const neverest = @import("neverest.zig");
 pub const server = @import("server.zig");
 pub const sqlite = @import("sqlite.zig");
 pub const watcher = @import("watcher.zig");
+pub const carillon = @import("carillon.zig");
+pub const pim = @import("pim.zig");
+pub const oauth = @import("oauth.zig");
+pub const cairn_config = @import("cairn_config.zig");
 
 pub const Email = mime.Email;
 pub const EmailHeaders = mime.EmailHeaders;
@@ -29,5 +33,13 @@ test {
     _ = server;
     _ = sqlite;
     _ = watcher;
+    _ = @import("account_config.zig");
+    _ = @import("cairn_config.zig");
+    _ = @import("carillon.zig");
+    _ = @import("http_io.zig");
+    _ = @import("http_util.zig");
+    _ = @import("process_stdin.zig");
+    _ = @import("rfc5322.zig");
+    _ = @import("toml_util.zig");
     _ = @import("tests.zig");
 }

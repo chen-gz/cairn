@@ -173,7 +173,8 @@
 
   function isTrashMailbox(name) {
     const low = String(name || "").toLowerCase();
-    return low.includes("trash") || low.includes("deleted") || low === "bin" || low.endsWith("/bin");
+    const folder = state.mailboxes?.find(m => m.name === name);
+    return folder?.role === "trash" || low.includes("trash") || low.includes("deleted") || low === "bin" || low.endsWith("/bin");
   }
 
   function isUntrustedMailbox(name) {
@@ -246,7 +247,7 @@
 
   function getArchiveMailbox(accountName) {
     if (accountName === state.account && state.mailboxes.length > 0) {
-      const arch = state.mailboxes.find((b) => b.name.toLowerCase() === "archive");
+      const arch = state.mailboxes.find((b) => b.role === "archive" || b.name.toLowerCase() === "archive");
       if (arch) return arch.name;
       const allMail = state.mailboxes.find((b) => {
         const low = b.name.toLowerCase();
@@ -262,6 +263,42 @@
 
   const pendingMessageActions = new Set();
 
+  function currentListScopeKey() {
+    return JSON.stringify([state.unifiedInbox, state.account, state.mailbox, state.searchQuery, state.searchScope]);
+  }
+
+  function snapshotEmailRemoval(m) {
+    const idx = state.emails.findIndex(
+      (e) => e.id === m.id && e.account === m.account && e.mailbox === m.mailbox
+    );
+    const wasUnread = !(m.flags || []).includes("\\Seen");
+    return {
+      scopeKey: currentListScopeKey(),
+      idx,
+      row: idx !== -1 ? state.emails[idx] : m,
+      wasSelected: state.selectedId === m.id && state.selectedAccount === m.account && state.selectedMailbox === m.mailbox,
+      wasUnread,
+      account: m.account,
+      mailbox: m.mailbox,
+    };
+  }
+
+  function restoreEmailRemoval(snap) {
+    if (snap.wasUnread) adjustUnreadCounts(snap.account, snap.mailbox, 1);
+    if (currentListScopeKey() !== snap.scopeKey) return;
+    const exists = state.emails.some(
+      (e) => e.id === snap.row.id && e.account === snap.row.account && e.mailbox === snap.row.mailbox
+    );
+    if (!exists && snap.idx !== -1) {
+      state.emails.splice(Math.min(snap.idx, state.emails.length), 0, snap.row);
+      state.total += 1;
+    }
+    renderEmailList();
+    if (snap.wasSelected && !state.currentEmail) {
+      selectEmail(snap.row.id, snap.row.account, snap.row.mailbox);
+    }
+  }
+
   async function archiveCurrentEmail(m) {
     const key = JSON.stringify([m.account, m.mailbox, m.id]);
     if (pendingMessageActions.has(key)) return;
@@ -272,6 +309,12 @@
     }
     clearDeleteArm();
     cancelAutoRead();
+    const shouldRemove = (!state.searchQuery && state.unifiedInbox) || state.searchScope === "mailbox" || state.searchQuery.length === 0;
+    const snap = shouldRemove ? snapshotEmailRemoval(m) : null;
+    if (snap) {
+      if (snap.wasUnread) adjustUnreadCounts(m.account, m.mailbox, -1);
+      removeEmailFromView(m);
+    }
     pendingMessageActions.add(key);
     try {
       await enqueueWrite(() => api(`/accounts/${encodeURIComponent(m.account)}/emails/${m.id}/move`, {
@@ -279,9 +322,6 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ from: m.mailbox, to: targetMailbox }),
       }));
-      if ((!state.searchQuery && state.unifiedInbox) || state.searchScope === "mailbox" || state.searchQuery.length === 0) {
-        removeEmailFromView(m);
-      }
       await Promise.allSettled([
         loadQueue(),
         loadAccounts(),
@@ -299,6 +339,7 @@
       });
       setStatus(`Queued archive to ${targetLabel} (u to undo, Sync to push)`, "ok");
     } catch (err) {
+      if (snap) restoreEmailRemoval(snap);
       setStatus("Archive failed: " + err.message, "err");
     } finally { pendingMessageActions.delete(key); }
   }
@@ -335,12 +376,14 @@
 
     clearDeleteArm();
     cancelAutoRead();
+    const snap = snapshotEmailRemoval(m);
+    if (snap.wasUnread) adjustUnreadCounts(m.account, m.mailbox, -1);
+    removeEmailFromView(m);
     pendingMessageActions.add(key);
     try {
       await enqueueWrite(() => api(`/accounts/${encodeURIComponent(m.account)}/emails/${m.id}?mailbox=${encodeURIComponent(m.mailbox)}`, {
         method: "DELETE",
       }));
-      removeEmailFromView(m);
       await Promise.allSettled([
         loadQueue(),
         loadAccounts(),
@@ -357,6 +400,7 @@
       });
       setStatus("Queued delete (u to undo, Sync to push)", "ok");
     } catch (err) {
+      restoreEmailRemoval(snap);
       setStatus("Delete failed: " + err.message, "err");
     } finally { pendingMessageActions.delete(key); }
   }
@@ -388,9 +432,9 @@
         loadQueue(),
       ]);
       await refreshCurrentEmail();
-      if (result?.message) setStatus(result.message, result.status === "partial" ? "" : "err");
+      if (result?.message) setStatus(result.message, result.status === "partial" ? "warn" : "err");
       else if (result?.status === "retryable") setStatus("Sync incomplete; retry when available", "err");
-      else if (result?.ok !== true) setStatus("Sync incomplete; check Queue", "err");
+      else if (result?.ok !== true) setStatus("Sync incomplete; check Queue", "warn");
       else setStatus(queueOnly ? "Applied local queue" : "Synced", "ok");
     } catch (err) {
       setStatus("Sync failed: " + err.message, "err");
@@ -401,6 +445,14 @@
       syncBtn.disabled = false;
       applyBtn.disabled = false;
       syncNowBtn.disabled = false;
+      if (!$("passwordModal").hidden && !passwordBusy) {
+        $("submitPasswordBtn").disabled = false;
+        $("retryPasswordCheckBtn").disabled = false;
+        if ($("updatePasswordStatus").textContent.startsWith("Sync is currently running.")) {
+          $("updatePasswordStatus").textContent = "";
+          $("updatePasswordStatus").dataset.error = "false";
+        }
+      }
     }
   }
 
@@ -433,7 +485,7 @@
     const prevSig = JSON.stringify([state.mailboxes, state.mailbox]);
     state.mailboxes = nextMailboxes;
     if (!state.mailboxes.some((m) => m.name === state.mailbox)) {
-      const inbox = state.mailboxes.find((m) => m.name.toUpperCase() === "INBOX") || state.mailboxes[0];
+      const inbox = state.mailboxes.find((m) => m.role === "inbox" || m.name.toUpperCase() === "INBOX") || state.mailboxes[0];
       state.mailbox = inbox ? inbox.name : "INBOX";
     }
     const nextSig = JSON.stringify([state.mailboxes, state.mailbox]);
@@ -596,6 +648,7 @@
 
   async function selectEmail(id, accountName, mailboxName) {
     cancelAutoRead();
+    cancelReaderImageLoading();
     clearDeleteArm();
     const acc = accountName || state.account;
     const mb = mailboxName || state.mailbox;

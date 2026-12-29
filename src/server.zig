@@ -8,6 +8,33 @@ const Allocator = mem.Allocator;
 
 const neverest = @import("neverest.zig");
 const watcher = @import("watcher.zig");
+const remote_image = @import("remote_image.zig");
+const account_setup = @import("account_setup.zig");
+const cairn_config = @import("cairn_config.zig");
+const pim = @import("pim.zig");
+const oauth = @import("oauth.zig");
+const carillon = @import("carillon.zig");
+const http_util = @import("http_util.zig");
+const http_io = @import("http_io.zig");
+
+pub const isLoopbackHost = http_util.isLoopbackHost;
+pub const normalizeListenHost = http_util.normalizeListenHost;
+pub const validateAllowedHosts = http_util.validateAllowedHosts;
+pub const percentDecodePath = http_util.percentDecodePath;
+pub const percentDecodeQuery = http_util.percentDecodeQuery;
+const checkQueryToken = http_util.checkQueryToken;
+const isEventsPath = http_util.isEventsPath;
+const getEventsQueryToken = http_util.getEventsQueryToken;
+const validRequestHost = http_util.validRequestHost;
+const checkSameOrigin = http_util.checkSameOrigin;
+const isJsonContentType = http_util.isJsonContentType;
+const jsonError = http_util.jsonError;
+const checkBearerToken = http_util.checkBearerToken;
+const parseBoolParam = http_util.parseBoolParam;
+const getQueryParam = http_util.getQueryParam;
+const serveSse = http_io.serveSse;
+const TimedStreamReader = http_io.TimedStreamReader;
+const TimedStreamWriter = http_io.TimedStreamWriter;
 
 pub const web_assets = struct {
     pub const index_html = @embedFile("web/index.html");
@@ -23,14 +50,14 @@ pub const web_assets = struct {
         @embedFile("web/js/06-search-modal.js") ++
         @embedFile("web/js/07-shortcuts.js") ++
         @embedFile("web/js/08-compose.js") ++
+        @embedFile("web/js/08-pim.js") ++
         @embedFile("web/js/09-settings-init.js") ++
         "})();\n";
 };
 const max_request_body: usize = 1024 * 1024; // 1 MiB
 const max_concurrent_conns: usize = 64;
 const max_sse_conns: usize = 16;
-const sse_heartbeat_secs: i64 = 25;
-const socket_io_timeout_ms: i32 = 30_000;
+const socket_io_timeout_ms = http_io.socket_io_timeout_ms;
 
 pub const RequestHeaders = struct {
     authorization: ?[]const u8 = null,
@@ -38,31 +65,6 @@ pub const RequestHeaders = struct {
     host: ?[]const u8 = null,
     content_type: ?[]const u8 = null,
 };
-
-pub fn isLoopbackHost(host: []const u8) bool {
-    if (host.len == 0) return false;
-    if (ascii.eqlIgnoreCase(host, "localhost")) return true;
-    if (Io.net.IpAddress.parseIp4(host, 0)) |addr| {
-        return addr.ip4.bytes[0] == 127;
-    } else |_| {}
-    const v6 = if (host[0] == '[') blk: {
-        if (host.len < 3 or host[host.len - 1] != ']') return false;
-        break :blk host[1 .. host.len - 1];
-    } else host;
-    if (Io.net.IpAddress.parseIp6(v6, 0)) |addr| {
-        const ipv6_loopback = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
-        return mem.eql(u8, &addr.ip6.bytes, &ipv6_loopback);
-    } else |_| {}
-    return false;
-}
-
-pub fn normalizeListenHost(host: []const u8) []const u8 {
-    if (ascii.eqlIgnoreCase(host, "localhost")) return "127.0.0.1";
-    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
-        return host[1 .. host.len - 1];
-    }
-    return host;
-}
 
 pub const ServerConfig = struct {
     listen_host: []const u8 = "127.0.0.1",
@@ -75,6 +77,7 @@ pub const ServerConfig = struct {
     api_token: ?[]const u8 = null,
     neverest_bin: []const u8 = "neverest",
     himalaya_bin: []const u8 = "himalaya",
+    carillon_bin: []const u8 = "carillon",
 };
 
 pub const MailboxesResult = struct {
@@ -101,6 +104,31 @@ pub const Route = union(enum) {
     health,
     events,
     accounts,
+    pim_overview,
+    pim_list: struct {
+        kind: pim.Kind,
+        collection: ?[]const u8,
+        query: ?[]const u8,
+        limit: usize,
+        offset: usize,
+    },
+    pim_detail: struct { kind: pim.Kind, id: u64 },
+    pim_sync,
+    oauth_start,
+    oauth_status: []const u8,
+    oauth_callback: struct {
+        state: []const u8,
+        code: ?[]const u8,
+    },
+    image_proxy,
+    setup,
+    setup_initialize,
+    update_password: struct {
+        account: ?[]const u8,
+    },
+    check_account: struct {
+        account: ?[]const u8,
+    },
     sync: struct {
         account: ?[]const u8,
         mode: neverest.SyncMode,
@@ -176,11 +204,30 @@ pub const Backend = struct {
     cancel_queue: *const fn (ctx: *anyopaque, arena: Allocator, account: ?[]const u8, row: []const u8) anyerror![]u8,
     send_email: *const fn (ctx: *anyopaque, arena: Allocator, account: ?[]const u8, req: neverest.SendEmailRequest) anyerror![]u8,
     save_draft: *const fn (ctx: *anyopaque, arena: Allocator, account: ?[]const u8, req: neverest.SendEmailRequest) anyerror![]u8,
+    fetch_image: ?*const fn (ctx: *anyopaque, arena: Allocator, url: []const u8) anyerror!remote_image.Image = null,
+    setup_status: ?*const fn (ctx: *anyopaque, arena: Allocator) anyerror!account_setup.Status = null,
+    setup_account: ?*const fn (ctx: *anyopaque, arena: Allocator, req: account_setup.Request) anyerror!account_setup.Result = null,
+    initialize_account: ?*const fn (ctx: *anyopaque, arena: Allocator, account: []const u8) anyerror!account_setup.Result = null,
+    update_password: ?*const fn (ctx: *anyopaque, arena: Allocator, account: []const u8, req: account_setup.PasswordRequest) anyerror!account_setup.PasswordResult = null,
+    check_account: ?*const fn (ctx: *anyopaque, arena: Allocator, account: []const u8) anyerror!account_setup.CheckResult = null,
+    pim_overview: ?*const fn (ctx: *anyopaque, arena: Allocator) anyerror!pim.Overview = null,
+    pim_list: ?*const fn (ctx: *anyopaque, arena: Allocator, kind: pim.Kind, collection: ?[]const u8, query: ?[]const u8, limit: usize, offset: usize) anyerror!pim.List = null,
+    pim_detail: ?*const fn (ctx: *anyopaque, arena: Allocator, kind: pim.Kind, id: u64) anyerror!?pim.Detail = null,
+    pim_sync: ?*const fn (ctx: *anyopaque, arena: Allocator, account: []const u8) anyerror![]u8 = null,
+    oauth_start: ?*const fn (ctx: *anyopaque, arena: Allocator, req: oauth.Request) anyerror!oauth.Start = null,
+    oauth_status: ?*const fn (ctx: *anyopaque, arena: Allocator, state: []const u8) anyerror!oauth.Status = null,
+    oauth_callback: ?*const fn (ctx: *anyopaque, arena: Allocator, state: []const u8, code: ?[]const u8) anyerror!bool = null,
 };
 
 pub const NeverestBackend = struct {
     store: neverest.Store,
     home_dir: []const u8 = "",
+    setup_error: ?anyerror = null,
+    image_proxy: ?*remote_image.Proxy = null,
+    carillon_reload: ?*std.atomic.Value(u64) = null,
+    oauth_sessions: ?*oauth.Sessions = null,
+    oauth_port: u16 = 3579,
+    oauth_allowed_hosts: []const u8 = "",
 
     pub fn backend(self: *NeverestBackend) Backend {
         return .{
@@ -198,7 +245,54 @@ pub const NeverestBackend = struct {
             .cancel_queue = cancelQueueImpl,
             .send_email = sendEmailImpl,
             .save_draft = saveDraftImpl,
+            .fetch_image = fetchImageImpl,
+            .setup_status = setupStatusImpl,
+            .setup_account = setupAccountImpl,
+            .initialize_account = initializeAccountImpl,
+            .update_password = updatePasswordImpl,
+            .check_account = checkAccountImpl,
+            .pim_overview = pimOverviewImpl,
+            .pim_list = pimListImpl,
+            .pim_detail = pimDetailImpl,
+            .pim_sync = pimSyncImpl,
+            .oauth_start = oauthStartImpl,
+            .oauth_status = oauthStatusImpl,
+            .oauth_callback = oauthCallbackImpl,
         };
+    }
+
+    fn fetchImageImpl(ctx: *anyopaque, arena: Allocator, url: []const u8) !remote_image.Image {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        if (self.image_proxy) |proxy| return proxy.fetch(arena, url);
+        return remote_image.fetch(arena, std.heap.page_allocator, self.store.io, url);
+    }
+
+    fn setupStatusImpl(ctx: *anyopaque, arena: Allocator) !account_setup.Status {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        if (self.setup_error) |err| return err;
+        return account_setup.status(arena, self.store);
+    }
+
+    fn setupAccountImpl(ctx: *anyopaque, arena: Allocator, req: account_setup.Request) !account_setup.Result {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        const res = try account_setup.add(arena, self.store, req);
+        if (self.carillon_reload) |seq| _ = seq.fetchAdd(1, .release);
+        return res;
+    }
+
+    fn initializeAccountImpl(ctx: *anyopaque, arena: Allocator, account: []const u8) !account_setup.Result {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        return account_setup.initialize(arena, self.store, account);
+    }
+
+    fn updatePasswordImpl(ctx: *anyopaque, arena: Allocator, account: []const u8, req: account_setup.PasswordRequest) !account_setup.PasswordResult {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        return account_setup.updatePassword(arena, self.store, account, req);
+    }
+
+    fn checkAccountImpl(ctx: *anyopaque, arena: Allocator, account: []const u8) !account_setup.CheckResult {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        return account_setup.checkAccount(arena, self.store, account);
     }
 
     fn listAccountsImpl(ctx: *anyopaque, arena: Allocator) anyerror![]neverest.AccountInfo {
@@ -216,6 +310,109 @@ pub const NeverestBackend = struct {
         const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
         const res = try self.store.listMailboxes(arena, account);
         return .{ .account = res.account, .mailboxes = res.mailboxes };
+    }
+
+    fn pimOverviewImpl(ctx: *anyopaque, arena: Allocator) !pim.Overview {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        return pim.overview(self.store, arena);
+    }
+
+    fn pimListImpl(ctx: *anyopaque, arena: Allocator, kind: pim.Kind, collection: ?[]const u8, query: ?[]const u8, limit: usize, offset: usize) !pim.List {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        return pim.list(self.store, arena, kind, collection, query, limit, offset);
+    }
+
+    fn pimDetailImpl(ctx: *anyopaque, arena: Allocator, kind: pim.Kind, id: u64) !?pim.Detail {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        return pim.detail(self.store, arena, kind, id);
+    }
+
+    fn pimSyncImpl(ctx: *anyopaque, arena: Allocator, account: []const u8) ![]u8 {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        return pim.sync(self.store, arena, account);
+    }
+
+    fn oauthStartImpl(ctx: *anyopaque, arena: Allocator, input: oauth.Request) !oauth.Start {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        const sessions = self.oauth_sessions orelse return error.OAuthUnavailable;
+        var req = input;
+        req.email = mem.trim(u8, req.email, " \t\r\n");
+        try account_setup.validateEmail(req.email);
+        const loaded = try cairn_config.load(arena, self.store.io, self.store.home_dir, self.store.xdg_config_home);
+        const accounts = try cairn_config.merge(arena, loaded);
+        for (accounts) |account| {
+            if (!ascii.eqlIgnoreCase(account.email, req.email)) continue;
+            if (account.provider != req.provider) return error.AccountAlreadyConfigured;
+            req.sync_contacts = req.sync_contacts or account.sync_contacts;
+            req.sync_calendar = req.sync_calendar or account.sync_calendar;
+        }
+        const clients = if (loaded.declared) |declared| declared.oauth_clients else cairn_config.OAuthClients{};
+        const configured = switch (req.provider) {
+            .gmail => clients.google,
+            .outlook => clients.microsoft,
+            .icloud => return error.OAuthUnsupported,
+        };
+        const default_redirect = try std.fmt.allocPrint(arena, "http://{s}:{d}/oauth/callback", .{ if (req.provider == .outlook) "localhost" else "127.0.0.1", self.oauth_port });
+        const redirect = if (configured) |client| client.redirect_uri orelse default_redirect else default_redirect;
+        if (!validOAuthRedirect(redirect, self.oauth_port, self.oauth_allowed_hosts)) return error.OAuthInvalidRedirect;
+        // Reauthorization can reuse the original client registration from the
+        // encrypted record without exposing it to the browser.
+        if (req.client_id == null and configured == null) {
+            const root = try cairn_config.directory(arena, self.store.home_dir, self.store.xdg_config_home);
+            if (oauth.storedClient(arena, self.store.io, root, req.provider, req.email, redirect)) |saved| {
+                req.client_id = saved.client_id;
+                if (req.client_secret == null) req.client_secret = saved.client_secret;
+            } else |_| {}
+        }
+        return sessions.start(arena, req, configured, default_redirect);
+    }
+
+    fn oauthStatusImpl(ctx: *anyopaque, arena: Allocator, state: []const u8) !oauth.Status {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        const sessions = self.oauth_sessions orelse return error.OAuthUnavailable;
+        return sessions.status(arena, state);
+    }
+
+    fn oauthCallbackImpl(ctx: *anyopaque, arena: Allocator, state: []const u8, code: ?[]const u8) !bool {
+        const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
+        const sessions = self.oauth_sessions orelse return error.OAuthUnavailable;
+        const session = try sessions.claim(state);
+        var status: oauth.Status = .{ .phase = "failed", .message = "Authorization was canceled or refused." };
+        defer sessions.finish(session, status);
+        const grant = code orelse return false;
+        const root = try cairn_config.directory(arena, self.store.home_dir, self.store.xdg_config_home);
+        const folders = oauth.authorize(arena, self.store.io, root, session.request, session.client, session.scope, grant, session.verifier) catch |err| {
+            status.message = oauthErrorMessage(err);
+            return false;
+        };
+        const loaded = try cairn_config.load(arena, self.store.io, self.store.home_dir, self.store.xdg_config_home);
+        if (loaded.declared) |declared| {
+            for (declared.accounts) |account| {
+                if (!account.oauth or !ascii.eqlIgnoreCase(account.email, session.request.email)) continue;
+                _ = account_setup.materialize(arena, self.store) catch |err| {
+                    status.message = oauthErrorMessage(err);
+                    return false;
+                };
+                break;
+            }
+        }
+        var attempt: usize = 0;
+        const result = while (true) : (attempt += 1) {
+            break account_setup.addOAuth(arena, self.store, session.request, folders) catch |err| {
+                if (err == error.SyncInProgress and attempt < 4) {
+                    Io.sleep(self.store.io, .fromSeconds(2), .awake) catch return false;
+                    continue;
+                }
+                status.message = if (err == error.OAuthDeclarationRequired)
+                    "OAuth credentials saved. Enable oauth and any contact/calendar options in this account's declarative Cairn configuration, then restart."
+                else
+                    oauthErrorMessage(err);
+                return false;
+            };
+        };
+        if (self.carillon_reload) |seq| _ = seq.fetchAdd(1, .release);
+        status = .{ .phase = "success", .account = result.account, .ready = result.ready, .first_account = result.first_account };
+        return true;
     }
 
     fn syncStoreImpl(ctx: *anyopaque, arena: Allocator, account: ?[]const u8, mode: neverest.SyncMode) anyerror![]u8 {
@@ -290,6 +487,43 @@ pub fn parseRoute(arena: Allocator, target: []const u8, method: http.Method) !Ro
     if (mem.eql(u8, path, "/health")) return .health;
     if (mem.eql(u8, path, "/events")) return .events;
     if (mem.eql(u8, path, "/accounts")) return .accounts;
+    if (mem.eql(u8, path, "/oauth/start")) return .oauth_start;
+    if (mem.eql(u8, path, "/oauth/status")) {
+        const state = getQueryParam(query, "state") orelse return .{ .bad_request = "missing OAuth state" };
+        return .{ .oauth_status = try percentDecodeQuery(arena, state) };
+    }
+    if (mem.eql(u8, path, "/oauth/callback")) {
+        const state = getQueryParam(query, "state") orelse return .{ .bad_request = "missing OAuth state" };
+        return .{ .oauth_callback = .{
+            .state = try percentDecodeQuery(arena, state),
+            .code = if (getQueryParam(query, "code")) |raw| try percentDecodeQuery(arena, raw) else null,
+        } };
+    }
+    if (mem.eql(u8, path, "/pim")) return .pim_overview;
+    if (mem.eql(u8, path, "/pim/sync")) return .pim_sync;
+    for ([_]pim.Kind{ .contacts, .calendar }) |kind| {
+        const prefix = try std.fmt.allocPrint(arena, "/pim/{s}", .{@tagName(kind)});
+        if (mem.eql(u8, path, prefix)) {
+            const limit = if (getQueryParam(query, "limit")) |raw| std.fmt.parseInt(usize, raw, 10) catch return .{ .bad_request = "invalid limit" } else 50;
+            const offset = if (getQueryParam(query, "offset")) |raw| std.fmt.parseInt(usize, raw, 10) catch return .{ .bad_request = "invalid offset" } else 0;
+            if (limit == 0 or limit > 200) return .{ .bad_request = "limit must be between 1 and 200" };
+            return .{ .pim_list = .{
+                .kind = kind,
+                .collection = if (getQueryParam(query, "collection")) |raw| try percentDecodeQuery(arena, raw) else null,
+                .query = if (getQueryParam(query, "q")) |raw| try percentDecodeQuery(arena, raw) else null,
+                .limit = limit,
+                .offset = offset,
+            } };
+        }
+        if (mem.startsWith(u8, path, prefix) and path.len > prefix.len and path[prefix.len] == '/') {
+            const id = std.fmt.parseInt(u64, path[prefix.len + 1 ..], 10) catch return .{ .bad_request = "invalid item id" };
+            if (id == 0) return .{ .bad_request = "invalid item id" };
+            return .{ .pim_detail = .{ .kind = kind, .id = id } };
+        }
+    }
+    if (mem.eql(u8, path, "/image-proxy")) return .image_proxy;
+    if (mem.eql(u8, path, "/setup")) return .setup;
+    if (mem.eql(u8, path, "/setup/initialize")) return .setup_initialize;
 
     var scoped_account: ?[]const u8 = null;
     var sub_path = path;
@@ -316,6 +550,14 @@ pub fn parseRoute(arena: Allocator, target: []const u8, method: http.Method) !Ro
             .account = account,
             .mode = if (parseBoolParam(getQueryParam(query, "queue_only"))) .queue_only else if (parseBoolParam(getQueryParam(query, "intents_only"))) .intents_only else .full,
         } };
+    }
+
+    if (mem.eql(u8, sub_path, "/password")) {
+        return .{ .update_password = .{ .account = account } };
+    }
+
+    if (mem.eql(u8, sub_path, "/check")) {
+        return .{ .check_account = .{ .account = account } };
     }
 
     if (mem.eql(u8, sub_path, "/send")) {
@@ -441,7 +683,9 @@ pub fn dispatch(
     const route = try parseRoute(arena, target, method);
 
     const method_ok = switch (route) {
-        .sync, .update_flags, .move_email, .send_email, .save_draft => method == .POST,
+        .sync, .pim_sync, .oauth_start, .update_flags, .move_email, .send_email, .save_draft, .image_proxy, .setup_initialize, .update_password, .check_account => method == .POST,
+        .oauth_callback => method == .GET,
+        .setup => method == .GET or method == .POST,
         .delete_email, .cancel_queue => method == .DELETE,
         .not_found, .bad_request => true,
         else => method == .GET or method == .HEAD,
@@ -478,6 +722,18 @@ pub fn dispatch(
             .status = .ok,
             .body = "{\"status\":\"ok\",\"service\":\"cairn\",\"protocol\":2}",
         },
+        .oauth_callback => |params| {
+            const callback = backend.oauth_callback orelse return .{ .status = .service_unavailable, .body = try jsonError(arena, "OAuth unavailable") };
+            const ok = callback(backend.ctx, arena, params.state, params.code) catch false;
+            return .{
+                .status = if (ok) .ok else .bad_request,
+                .content_type = "text/html; charset=utf-8",
+                .body = if (ok)
+                    "<!doctype html><meta name=\"referrer\" content=\"no-referrer\"><title>Cairn</title><h1>Authorization complete</h1><p>Return to Cairn to continue.</p>"
+                else
+                    "<!doctype html><meta name=\"referrer\" content=\"no-referrer\"><title>Cairn</title><h1>Authorization incomplete</h1><p>Return to Cairn for details.</p>",
+            };
+        },
         else => {},
     }
 
@@ -504,7 +760,7 @@ pub fn dispatch(
     }
 
     // Require application/json on JSON POST routes to block text/plain CSRF simple requests.
-    if (route == .update_flags or route == .move_email or route == .send_email or route == .save_draft) {
+    if (route == .oauth_start or route == .update_flags or route == .move_email or route == .send_email or route == .save_draft or route == .image_proxy or route == .setup_initialize or route == .update_password or route == .pim_sync or (route == .setup and method == .POST)) {
         if (!isJsonContentType(headers.content_type)) {
             return .{
                 .status = .unsupported_media_type,
@@ -514,7 +770,7 @@ pub fn dispatch(
     }
 
     switch (route) {
-        .index, .styles_css, .mobile_css, .app_js, .health => unreachable,
+        .index, .styles_css, .mobile_css, .app_js, .health, .oauth_callback => unreachable,
         .events => return .{
             .status = .ok,
             .body = "",
@@ -534,6 +790,98 @@ pub fn dispatch(
             };
             const body = try std.json.Stringify.valueAlloc(arena, .{ .accounts = accounts }, .{});
             return .{ .status = .ok, .body = body };
+        },
+        .oauth_start => {
+            const req = std.json.parseFromSliceLeaky(oauth.Request, arena, req_body, .{}) catch
+                return .{ .status = .bad_request, .body = try jsonError(arena, "invalid OAuth request") };
+            const start = backend.oauth_start orelse return .{ .status = .service_unavailable, .body = try jsonError(arena, "OAuth unavailable") };
+            const result = start(backend.ctx, arena, req) catch |err| return .{ .status = .bad_request, .body = try jsonError(arena, oauthErrorMessage(err)) };
+            return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(arena, result, .{}) };
+        },
+        .oauth_status => |state| {
+            const status_fn = backend.oauth_status orelse return .{ .status = .service_unavailable, .body = try jsonError(arena, "OAuth unavailable") };
+            const result = status_fn(backend.ctx, arena, state) catch |err| return .{ .status = .not_found, .body = try jsonError(arena, oauthErrorMessage(err)) };
+            return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(arena, result, .{}) };
+        },
+        .pim_overview => {
+            const load = backend.pim_overview orelse return .{ .status = .service_unavailable, .body = try jsonError(arena, "contacts and calendar unavailable") };
+            const result = load(backend.ctx, arena) catch |err| return backendErrorResponse(arena, err);
+            return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(arena, result, .{}) };
+        },
+        .pim_list => |params| {
+            const load = backend.pim_list orelse return .{ .status = .service_unavailable, .body = try jsonError(arena, "contacts and calendar unavailable") };
+            const result = load(backend.ctx, arena, params.kind, params.collection, params.query, params.limit, params.offset) catch |err| return backendErrorResponse(arena, err);
+            return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(arena, result, .{}) };
+        },
+        .pim_detail => |params| {
+            const load = backend.pim_detail orelse return .{ .status = .service_unavailable, .body = try jsonError(arena, "contacts and calendar unavailable") };
+            const result = load(backend.ctx, arena, params.kind, params.id) catch |err| {
+                if (err == error.BodyNotHydrated) return .{ .status = .not_found, .body = try jsonError(arena, "item is not downloaded; synchronize the account") };
+                return backendErrorResponse(arena, err);
+            };
+            if (result) |item| return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(arena, item, .{}) };
+            return .{ .status = .not_found, .body = try jsonError(arena, "item not found") };
+        },
+        .pim_sync => {
+            const req = std.json.parseFromSliceLeaky(struct { account: []const u8 }, arena, req_body, .{}) catch
+                return .{ .status = .bad_request, .body = try jsonError(arena, "invalid sync account") };
+            const sync_fn = backend.pim_sync orelse return .{ .status = .service_unavailable, .body = try jsonError(arena, "contacts and calendar unavailable") };
+            const result = sync_fn(backend.ctx, arena, req.account) catch |err| return backendErrorResponse(arena, err);
+            return .{ .status = .ok, .body = result };
+        },
+        .image_proxy => {
+            const data = std.json.parseFromSliceLeaky(struct { url: []const u8 }, arena, req_body, .{}) catch {
+                return .{ .status = .bad_request, .body = try jsonError(arena, "invalid image request") };
+            };
+            const load = backend.fetch_image orelse {
+                return .{ .status = .service_unavailable, .body = try jsonError(arena, "image proxy unavailable") };
+            };
+            const image = load(backend.ctx, arena, data.url) catch |err| {
+                const status: http.Status = switch (err) {
+                    error.InvalidImageUrl => .bad_request,
+                    error.BlockedImageAddress => .forbidden,
+                    error.NotAnImage => .unsupported_media_type,
+                    error.ImageTooLarge, error.StreamTooLong => .payload_too_large,
+                    error.ImageProxyBusy => .service_unavailable,
+                    error.ImageTimeout => .gateway_timeout,
+                    else => .bad_gateway,
+                };
+                return .{ .status = status, .body = try jsonError(arena, "remote image unavailable") };
+            };
+            return .{ .status = .ok, .body = image.bytes, .content_type = image.content_type };
+        },
+        .setup => {
+            if (method == .GET) {
+                const load = backend.setup_status orelse return .{ .status = .service_unavailable, .body = try jsonError(arena, "account setup unavailable") };
+                const status = load(backend.ctx, arena) catch |err| return setupErrorResponse(arena, err);
+                return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(arena, status, .{}) };
+            }
+            const req = std.json.parseFromSliceLeaky(account_setup.Request, arena, req_body, .{}) catch
+                return .{ .status = .bad_request, .body = try jsonError(arena, "invalid account setup fields") };
+            const setup = backend.setup_account orelse return .{ .status = .service_unavailable, .body = try jsonError(arena, "account setup unavailable") };
+            const result = setup(backend.ctx, arena, req) catch |err| return setupErrorResponse(arena, err);
+            return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(arena, result, .{}) };
+        },
+        .setup_initialize => {
+            const req = std.json.parseFromSliceLeaky(struct { account: []const u8 }, arena, req_body, .{}) catch
+                return .{ .status = .bad_request, .body = try jsonError(arena, "invalid account") };
+            const initialize = backend.initialize_account orelse return .{ .status = .service_unavailable, .body = try jsonError(arena, "account setup unavailable") };
+            const result = initialize(backend.ctx, arena, req.account) catch |err| return setupErrorResponse(arena, err);
+            return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(arena, result, .{}) };
+        },
+        .update_password => |params| {
+            const account_name = params.account orelse return .{ .status = .bad_request, .body = try jsonError(arena, "missing account") };
+            const req = std.json.parseFromSliceLeaky(account_setup.PasswordRequest, arena, req_body, .{}) catch
+                return .{ .status = .bad_request, .body = try jsonError(arena, "invalid password payload") };
+            const update_fn = backend.update_password orelse return .{ .status = .service_unavailable, .body = try jsonError(arena, "password update unavailable") };
+            const result = update_fn(backend.ctx, arena, account_name, req) catch |err| return setupErrorResponse(arena, err);
+            return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(arena, result, .{}) };
+        },
+        .check_account => |params| {
+            const account_name = params.account orelse return .{ .status = .bad_request, .body = try jsonError(arena, "missing account") };
+            const check_fn = backend.check_account orelse return .{ .status = .service_unavailable, .body = try jsonError(arena, "account check unavailable") };
+            const result = check_fn(backend.ctx, arena, account_name) catch |err| return setupErrorResponse(arena, err);
+            return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(arena, result, .{}) };
         },
         .mailboxes => |params| {
             const res = backend.list_mailboxes(backend.ctx, arena, params.account) catch |err| {
@@ -677,6 +1025,60 @@ pub fn dispatch(
     }
 }
 
+fn validOAuthRedirect(raw: []const u8, port: u16, allowed_hosts: []const u8) bool {
+    const uri = std.Uri.parse(raw) catch return false;
+    if (uri.host == null or uri.user != null or uri.password != null or uri.fragment != null or uri.query != null) return false;
+    const sep = mem.find(u8, raw, "://") orelse return false;
+    const path = mem.findScalarPos(u8, raw, sep + 3, '/') orelse return false;
+    if (!mem.eql(u8, raw[path..], "/oauth/callback")) return false;
+    const authority = raw[sep + 3 .. path];
+    if (!validRequestHost(authority, "127.0.0.1", allowed_hosts)) return false;
+    if (ascii.eqlIgnoreCase(uri.scheme, "https")) return true;
+    if (!ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+    var host_buffer: [256]u8 = undefined;
+    const host = uri.host.?.toRaw(&host_buffer) catch return false;
+    return isLoopbackHost(host) and (uri.port orelse 80) == port;
+}
+
+fn oauthErrorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.OAuthClientMissing => "Configure an OAuth client ID and the required client secret.",
+        error.OAuthInvalidRedirect => "OAuth redirect URI must point to Cairn's loopback callback or an allowed HTTPS host.",
+        error.OAuthIdentityMismatch => "The authorized account does not match the supplied email address.",
+        error.OAuthProviderRejected => "The provider rejected authorization. Verify the client registration, redirect URI and permissions.",
+        error.OAuthAuthorizationRequired => "Authorize the account again to obtain a refresh token.",
+        error.OAuthStateInvalid => "OAuth session expired or was already used. Start authorization again.",
+        error.OAuthSessionsBusy => "Too many authorization sessions are active. Retry in a few minutes.",
+        error.OAuthUnsupported => "OAuth is available for Google and Outlook accounts.",
+        error.InvalidEmail => "Enter a valid email address.",
+        error.AccountAlreadyConfigured => "This account is already configured with a different provider or external configuration.",
+        error.SetupConnectionFailed => "OAuth credentials saved, but the provider connection check failed.",
+        error.CredentialStoreFailed, error.CredentialStoreUnavailable => "Unable to save OAuth credentials in the platform credential store.",
+        error.SyncInProgress => "OAuth credentials saved. Retry account initialization after the current sync.",
+        else => "OAuth authorization could not be completed. Check the provider and local configuration.",
+    };
+}
+
+fn setupErrorResponse(arena: Allocator, err: anyerror) !Response {
+    const status: http.Status, const message: []const u8 = switch (err) {
+        error.InvalidEmail => .{ .bad_request, "Enter a valid email address" },
+        error.InvalidAppPassword => .{ .bad_request, "Enter a valid app password" },
+        error.OAuthAuthorizationRequired => .{ .bad_request, "Authorize this account with OAuth" },
+        error.AccountAlreadyConfigured => .{ .conflict, "This email account is already configured" },
+        error.SyncInProgress => .{ .conflict, "Another sync or account setup is running" },
+        error.SetupConfigConflict => .{ .conflict, "The account configuration changed or is externally managed; retry after checking the configuration files" },
+        error.SetupConfigInvalid, neverest.StoreError.StoreConfigMismatch => .{ .conflict, "Check the Neverest and Himalaya configuration and shared store path" },
+        error.SetupConnectionFailed => .{ .bad_gateway, "Provider connection check failed. Check the email address, app password and network connection." },
+        error.CredentialStoreFailed => .{ .service_unavailable, "Unable to save the app password in the platform credential store. Unlock the keyring and retry." },
+        error.CredentialAlreadyExists => .{ .conflict, "A credential item already exists. Retry account setup." },
+        error.CredentialStoreUnavailable => .{ .service_unavailable, "This platform does not have the configured credential store." },
+        error.PasswordUpdateUnsupported => .{ .unprocessable_entity, "This account's password is not stored in the platform keyring/Keychain and cannot be updated from the UI." },
+        error.AccountNotFound => .{ .not_found, "Account not found" },
+        else => .{ .internal_server_error, "Account setup could not update the local configuration" },
+    };
+    return .{ .status = status, .body = try jsonError(arena, message) };
+}
+
 fn backendErrorResponse(arena: Allocator, err: anyerror) !Response {
     if (err == neverest.StoreError.AccountNotFound) {
         return .{
@@ -739,10 +1141,21 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
     var db_pool = neverest.sqlite.Pool.init(gpa);
     defer db_pool.deinit();
 
+    var image_proxy = remote_image.Proxy.init(gpa, io);
+    defer image_proxy.deinit();
+    var oauth_sessions: oauth.Sessions = .{ .gpa = gpa, .io = io };
+    defer oauth_sessions.deinit();
+
     var write_mutex: Io.Mutex = .init;
     var sync_running: std.atomic.Value(bool) = .init(false);
+    var carillon_reload: std.atomic.Value(u64) = .init(0);
     var nv_backend: NeverestBackend = .{
         .home_dir = cfg.home_dir,
+        .image_proxy = &image_proxy,
+        .carillon_reload = &carillon_reload,
+        .oauth_sessions = &oauth_sessions,
+        .oauth_port = cfg.listen_port,
+        .oauth_allowed_hosts = cfg.allowed_hosts,
         .store = .{
             .io = io,
             .store_root = cfg.store_root,
@@ -751,10 +1164,18 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
             .home_dir = cfg.home_dir,
             .neverest_bin = cfg.neverest_bin,
             .himalaya_bin = cfg.himalaya_bin,
+            .carillon_bin = cfg.carillon_bin,
             .write_mutex = &write_mutex,
             .sync_running = &sync_running,
             .db_pool = &db_pool,
         },
+    };
+    var config_arena = std.heap.ArenaAllocator.init(gpa);
+    defer config_arena.deinit();
+    const declared_accounts = account_setup.materialize(config_arena.allocator(), nv_backend.store) catch |err| blk: {
+        nv_backend.setup_error = err;
+        std.log.err("Cairn account configuration: {s}", .{@errorName(err)});
+        break :blk &.{};
     };
 
     var active_conns: std.atomic.Value(usize) = .init(0);
@@ -771,6 +1192,19 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
 
     watcher.startStoreWatcher(gpa, io, cfg.store_root, &event_hub) catch |err| {
         std.log.warn("failed to start store watcher: {s}", .{@errorName(err)});
+    };
+    if (declared_accounts.len > 0) {
+        conn_group.concurrent(io, initializeDeclaredAccounts, .{ gpa, nv_backend.store, declared_accounts, &event_hub }) catch |err| {
+            std.log.warn("unable to start declarative account setup: {s}", .{@errorName(err)});
+        };
+    }
+    conn_group.concurrent(io, carillon.run, .{carillon.Supervisor{
+        .gpa = gpa,
+        .store = nv_backend.store,
+        .hub = &event_hub,
+        .reload_seq = &carillon_reload,
+    }}) catch |err| {
+        std.log.warn("unable to start carillon watcher: {s}", .{@errorName(err)});
     };
 
     std.log.info(
@@ -799,287 +1233,32 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
     }
 }
 
-fn createWakePipe() ![2]std.posix.fd_t {
-    var fds: [2]std.posix.fd_t = undefined;
-    if (builtin.os.tag == .linux) {
-        const linux = std.os.linux;
-        const raw = linux.pipe2(&fds, .{ .NONBLOCK = true, .CLOEXEC = true });
-        if (@as(isize, @bitCast(raw)) < 0) return error.PipeFailed;
-        return fds;
-    } else {
-        if (std.c.pipe(&fds) != 0) return error.PipeFailed;
-        errdefer {
-            _ = std.c.close(fds[0]);
-            _ = std.c.close(fds[1]);
-        }
-        for (fds) |fd| {
-            const fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
-            if (fl < 0) return error.FcntlFailed;
-            const o_nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
-            if (std.c.fcntl(fd, std.c.F.SETFL, fl | o_nonblock) < 0) return error.FcntlFailed;
-            const fd_fl = std.c.fcntl(fd, std.c.F.GETFD, @as(c_int, 0));
-            if (fd_fl < 0) return error.FcntlFailed;
-            if (std.c.fcntl(fd, std.c.F.SETFD, fd_fl | std.c.FD_CLOEXEC) < 0) return error.FcntlFailed;
-        }
-        return fds;
-    }
-}
-
-fn closeOsFd(fd: std.posix.fd_t) void {
-    if (builtin.os.tag == .linux) {
-        _ = std.os.linux.close(fd);
-    } else {
-        _ = std.c.close(fd);
-    }
-}
-
-fn drainWakePipe(fd: std.posix.fd_t) void {
-    var buf: [64]u8 = undefined;
-    while (true) {
-        if (builtin.os.tag == .linux) {
-            const raw = std.os.linux.read(fd, &buf, buf.len);
-            if (@as(isize, @bitCast(raw)) <= 0) break;
+fn initializeDeclaredAccounts(gpa: Allocator, store: neverest.Store, declared: []const cairn_config.Account, hub: *watcher.EventHub) void {
+    for (declared) |definition| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const existing = store.listAccounts(allocator) catch continue;
+        for (existing) |account| {
+            if (mem.eql(u8, account.name, definition.name)) break;
         } else {
-            const rc = std.c.read(fd, &buf, buf.len);
-            if (rc <= 0) break;
-        }
-    }
-}
-
-fn isPeerReadableClosed(fd: Io.net.Socket.Handle, revents: i16) bool {
-    if ((revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) return true;
-    if ((revents & std.posix.POLL.IN) != 0) {
-        var peek_buf: [1]u8 = undefined;
-        if (builtin.os.tag == .linux) {
-            const linux = std.os.linux;
-            const flags: u32 = linux.MSG.PEEK | linux.MSG.DONTWAIT;
-            const raw = linux.recvfrom(fd, &peek_buf, peek_buf.len, flags, null, null);
-            const rc: isize = @bitCast(raw);
-            if (rc == 0) return true;
-            if (rc < 0) {
-                return switch (linux.errno(raw)) {
-                    .AGAIN, .INTR => false,
-                    else => true,
+            var attempt: usize = 0;
+            while (attempt < 5) : (attempt += 1) {
+                const result = account_setup.initialize(allocator, store, definition.name) catch |err| {
+                    if (err == error.SyncInProgress and attempt + 1 < 5) {
+                        Io.sleep(store.io, .fromSeconds(2), .awake) catch return;
+                        continue;
+                    }
+                    std.log.warn("declarative account initialization failed for '{s}': {s}", .{ definition.name, @errorName(err) });
+                    break;
                 };
-            }
-        } else {
-            const flags: u32 = std.c.MSG.PEEK | std.c.MSG.DONTWAIT;
-            const rc = std.c.recv(fd, &peek_buf, peek_buf.len, flags);
-            if (rc == 0) return true;
-            if (rc < 0) {
-                return switch (std.posix.errno(rc)) {
-                    .AGAIN, .INTR => false,
-                    else => true,
-                };
+                if (!result.ready) std.log.warn("declarative account initialization incomplete for '{s}'; retry in Account Setup", .{definition.name});
+                hub.notify(store.io);
+                break;
             }
         }
     }
-    return false;
 }
-
-fn serveSse(
-    io: Io,
-    fd: Io.net.Socket.Handle,
-    writer: *Io.Writer,
-    hub: *watcher.EventHub,
-    active_sse: *std.atomic.Value(usize),
-) void {
-    const prev_sse = active_sse.fetchAdd(1, .monotonic);
-    if (prev_sse >= max_sse_conns) {
-        _ = active_sse.fetchSub(1, .monotonic);
-        writer.writeAll(
-            "HTTP/1.1 503 Service Unavailable\r\n" ++
-                "Content-Type: application/json; charset=utf-8\r\n" ++
-                "X-Content-Type-Options: nosniff\r\n" ++
-                "Cache-Control: no-store\r\n" ++
-                "Connection: close\r\n" ++
-                "Content-Length: 31\r\n\r\n" ++
-                "{\"error\":\"too many SSE clients\"}",
-        ) catch {};
-        writer.flush() catch {};
-        return;
-    }
-    defer _ = active_sse.fetchSub(1, .monotonic);
-
-    const wake_pipe = createWakePipe() catch {
-        writer.writeAll(
-            "HTTP/1.1 500 Internal Server Error\r\n" ++
-                "Content-Type: application/json; charset=utf-8\r\n" ++
-                "X-Content-Type-Options: nosniff\r\n" ++
-                "Cache-Control: no-store\r\n" ++
-                "Connection: close\r\n" ++
-                "Content-Length: 32\r\n\r\n" ++
-                "{\"error\":\"failed to open event\"}",
-        ) catch {};
-        writer.flush() catch {};
-        return;
-    };
-    defer closeOsFd(wake_pipe[0]);
-    defer closeOsFd(wake_pipe[1]);
-
-    var waiter: watcher.EventHub.Waiter = .{ .wake_fd = wake_pipe[1] };
-    var last_ver = hub.addWaiter(io, &waiter);
-    defer hub.removeWaiter(io, &waiter);
-
-    writer.writeAll(
-        "HTTP/1.1 200 OK\r\n" ++
-            "Content-Type: text/event-stream; charset=utf-8\r\n" ++
-            "X-Content-Type-Options: nosniff\r\n" ++
-            "Cache-Control: no-cache\r\n" ++
-            "X-Accel-Buffering: no\r\n" ++
-            "Connection: close\r\n\r\n" ++
-            ": connected\n\n",
-    ) catch return;
-    writer.flush() catch return;
-
-    var pfds = [_]std.posix.pollfd{
-        .{ .fd = wake_pipe[0], .events = std.posix.POLL.IN, .revents = 0 },
-        .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
-    };
-    const heartbeat_ms: i32 = @intCast(sse_heartbeat_secs * 1000);
-    while (true) {
-        pfds[0].revents = 0;
-        pfds[1].revents = 0;
-        const ready = std.posix.poll(&pfds, heartbeat_ms) catch return;
-        if (ready == 0) {
-            writer.writeAll(": ping\n\n") catch return;
-            writer.flush() catch return;
-            continue;
-        }
-        if (pfds[1].revents != 0 and isPeerReadableClosed(fd, pfds[1].revents)) {
-            return;
-        }
-        if ((pfds[0].revents & std.posix.POLL.IN) != 0) {
-            drainWakePipe(wake_pipe[0]);
-            const next_ver = hub.current(io);
-            if (next_ver != last_ver) {
-                last_ver = next_ver;
-                var msg_buf: [64]u8 = undefined;
-                const msg = std.fmt.bufPrint(&msg_buf, "event: change\ndata: {{\"v\":{d}}}\n\n", .{next_ver}) catch return;
-                writer.writeAll(msg) catch return;
-                writer.flush() catch return;
-            }
-        } else if ((pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
-            return;
-        }
-    }
-}
-
-fn pollSocket(fd: Io.net.Socket.Handle, events: i16, timeout_ms: i32, timed_out: *bool) bool {
-    var pfd = [_]std.posix.pollfd{.{
-        .fd = fd,
-        .events = events,
-        .revents = 0,
-    }};
-    const ready = std.posix.poll(&pfd, timeout_ms) catch return false;
-    if (ready == 0) {
-        timed_out.* = true;
-        return false;
-    }
-    if ((pfd[0].revents & std.posix.POLL.NVAL) != 0) return false;
-    return true;
-}
-
-const TimedStreamReader = struct {
-    io: Io,
-    stream: Io.net.Stream,
-    timeout_ms: i32,
-    timed_out: bool = false,
-    err: ?Io.net.Stream.Reader.Error = null,
-    interface: Io.Reader,
-
-    fn init(stream: Io.net.Stream, io: Io, buffer: []u8, timeout_ms: i32) TimedStreamReader {
-        return .{
-            .io = io,
-            .stream = stream,
-            .timeout_ms = timeout_ms,
-            .interface = .{
-                .vtable = &.{
-                    .stream = streamImpl,
-                    .readVec = readVec,
-                },
-                .buffer = buffer,
-                .seek = 0,
-                .end = 0,
-            },
-        };
-    }
-
-    fn streamImpl(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
-        const dest = limit.slice(try io_w.writableSliceGreedy(1));
-        var data: [1][]u8 = .{dest};
-        const n = try readVec(io_r, &data);
-        io_w.advance(n);
-        return n;
-    }
-
-    fn readVec(io_r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
-        const r: *TimedStreamReader = @alignCast(@fieldParentPtr("interface", io_r));
-        var iovecs_buffer: [8][]u8 = undefined;
-        const dest_n, const data_size = try io_r.writableVector(&iovecs_buffer, data);
-        const dest = iovecs_buffer[0..dest_n];
-        std.debug.assert(dest[0].len > 0);
-        if (!pollSocket(r.stream.socket.handle, std.posix.POLL.IN, r.timeout_ms, &r.timed_out)) {
-            return error.ReadFailed;
-        }
-        const n = r.stream.read(r.io, dest) catch |err| {
-            r.err = err;
-            return error.ReadFailed;
-        };
-        if (n == 0) return error.EndOfStream;
-        if (n > data_size) {
-            io_r.end += n - data_size;
-            return data_size;
-        }
-        return n;
-    }
-};
-
-const TimedStreamWriter = struct {
-    io: Io,
-    stream: Io.net.Stream,
-    timeout_ms: i32,
-    timed_out: bool = false,
-    err: ?Io.net.Stream.Writer.Error = null,
-    interface: Io.Writer,
-
-    fn init(stream: Io.net.Stream, io: Io, buffer: []u8, timeout_ms: i32) TimedStreamWriter {
-        return .{
-            .io = io,
-            .stream = stream,
-            .timeout_ms = timeout_ms,
-            .interface = .{
-                .vtable = &.{
-                    .drain = drain,
-                },
-                .buffer = buffer,
-            },
-        };
-    }
-
-    fn drain(io_w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
-        const w: *TimedStreamWriter = @alignCast(@fieldParentPtr("interface", io_w));
-        if (!pollSocket(w.stream.socket.handle, std.posix.POLL.OUT, w.timeout_ms, &w.timed_out)) {
-            return error.WriteFailed;
-        }
-        const buffered = io_w.buffered();
-        const result = w.io.operate(.{ .net_write = .{
-            .socket_handle = w.stream.socket.handle,
-            .header = buffered,
-            .data = data,
-            .splat = splat,
-            .control = &.{},
-        } }) catch |err| {
-            w.err = err;
-            return error.WriteFailed;
-        };
-        const n = result.net_write catch |err| {
-            w.err = err;
-            return error.WriteFailed;
-        };
-        return io_w.consume(n);
-    }
-};
 
 pub fn serveConnection(
     gpa: Allocator,
@@ -1251,213 +1430,20 @@ pub fn serveConnection(
             };
         };
 
+        const response_headers = [_]http.Header{
+            .{ .name = "content-type", .value = resp.content_type },
+            .{ .name = "x-content-type-options", .value = "nosniff" },
+            .{ .name = "cache-control", .value = "no-store" },
+            .{ .name = "content-security-policy", .value = "default-src 'none'; sandbox" },
+        };
         req.respond(resp.body, .{
             .status = resp.status,
             .keep_alive = keep_alive,
-            .extra_headers = &.{
-                .{ .name = "content-type", .value = resp.content_type },
-                .{ .name = "x-content-type-options", .value = "nosniff" },
-                .{ .name = "cache-control", .value = "no-store" },
-            },
+            .extra_headers = if (mem.startsWith(u8, resp.content_type, "image/")) &response_headers else response_headers[0..3],
         }) catch return;
 
         if (!keep_alive) return;
     }
-}
-
-fn checkQueryToken(arena: Allocator, target: []const u8, expected: []const u8) bool {
-    const q_tok = getEventsQueryToken(arena, target) orelse return false;
-    return q_tok.len == expected.len and mem.eql(u8, q_tok, expected);
-}
-
-fn isEventsPath(target: []const u8) bool {
-    const q_idx = mem.findScalar(u8, target, '?');
-    const path_raw = if (q_idx) |i| target[0..i] else target;
-    const path = if (path_raw.len > 1 and path_raw[path_raw.len - 1] == '/')
-        path_raw[0 .. path_raw.len - 1]
-    else
-        path_raw;
-    return mem.eql(u8, path, "/events");
-}
-
-fn getEventsQueryToken(arena: Allocator, target: []const u8) ?[]const u8 {
-    const q_idx = mem.findScalar(u8, target, '?') orelse return null;
-    const raw = getQueryParam(target[q_idx + 1 ..], "token") orelse return null;
-    return percentDecodeQuery(arena, raw) catch null;
-}
-
-const HostAuthority = struct {
-    name: []const u8,
-    port: ?u16 = null,
-};
-
-fn parseHostAuthority(host: []const u8) ?HostAuthority {
-    if (host.len == 0) return null;
-    const end = if (host[0] == '[')
-        (mem.findScalar(u8, host, ']') orelse return null) + 1
-    else
-        mem.findScalar(u8, host, ':') orelse host.len;
-    const name = host[0..end];
-    if (name.len == 0) return null;
-    if (name[0] == '[') {
-        if (name.len < 3) return null;
-        _ = Io.net.IpAddress.parseIp6(name[1 .. name.len - 1], 0) catch return null;
-    } else {
-        if (name.len > 253) return null;
-        var labels = mem.splitScalar(u8, name, '.');
-        while (labels.next()) |label| {
-            if (label.len == 0 or label.len > 63 or label[0] == '-' or label[label.len - 1] == '-') return null;
-            for (label) |c| {
-                if (!ascii.isAlphanumeric(c) and c != '-') return null;
-            }
-        }
-    }
-    if (end == host.len) return .{ .name = name };
-    if (host[end] != ':' or end + 1 == host.len) return null;
-    for (host[end + 1 ..]) |c| {
-        if (!ascii.isDigit(c)) return null;
-    }
-    const port = std.fmt.parseInt(u16, host[end + 1 ..], 10) catch return null;
-    if (port == 0) return null;
-    return .{ .name = name, .port = port };
-}
-
-/// Extra reverse-proxy authorities must be explicitly configured.
-pub fn validateAllowedHosts(raw: []const u8) bool {
-    if (raw.len == 0) return true;
-    var entries = mem.splitScalar(u8, raw, ',');
-    while (entries.next()) |entry| {
-        _ = parseHostAuthority(mem.trim(u8, entry, " \t")) orelse return false;
-    }
-    return true;
-}
-
-fn validRequestHost(host_opt: ?[]const u8, listen_host: []const u8, allowed_hosts: []const u8) bool {
-    const host = parseHostAuthority(host_opt orelse return false) orelse return false;
-    if (isLoopbackHost(host.name)) return true;
-    // Authenticated non-loopback listeners retain their default direct/LAN access.
-    if (!isLoopbackHost(listen_host) and allowed_hosts.len == 0) return true;
-    var entries = mem.splitScalar(u8, allowed_hosts, ',');
-    while (entries.next()) |entry| {
-        const allowed = parseHostAuthority(mem.trim(u8, entry, " \t")) orelse continue;
-        if (ascii.eqlIgnoreCase(host.name, allowed.name) and
-            (allowed.port == null or allowed.port == host.port)) return true;
-    }
-    return false;
-}
-
-test "loopback Host validation allows only local or configured authorities" {
-    for ([_][]const u8{ "localhost", "127.0.0.1:3579", "[::1]:3579" }) |host| {
-        try std.testing.expect(validRequestHost(host, "127.0.0.1", ""));
-    }
-    const allowed = "mail.example.com, other.example.com:8443";
-    try std.testing.expect(!validRequestHost("mail.example.com", "127.0.0.1", ""));
-    try std.testing.expect(validRequestHost("MAIL.example.com", "127.0.0.1", allowed));
-    try std.testing.expect(validRequestHost("mail.example.com:443", "127.0.0.1", allowed));
-    try std.testing.expect(validRequestHost("other.example.com:8443", "127.0.0.1", allowed));
-    for ([_][]const u8{ "evil.example:3579", "localhost.evil.example", "mail.example.com.evil.example", "mail.example.com:bad", "mail.example.com@evil.example", "mail.example.com\\evil.example", "other.example.com:443", "localhost:bad", "localhost@evil.example" }) |host| {
-        try std.testing.expect(!validRequestHost(host, "127.0.0.1", allowed));
-    }
-    try std.testing.expect(!validRequestHost(null, "127.0.0.1", allowed));
-    try std.testing.expect(validateAllowedHosts(allowed));
-    for ([_][]const u8{ "https://mail.example.com", "*.example.com", "mail.example.com,", "mail.example.com:0", "mail.example.com/path" }) |invalid| {
-        try std.testing.expect(!validateAllowedHosts(invalid));
-    }
-}
-
-fn checkSameOrigin(origin_opt: ?[]const u8, host_opt: ?[]const u8) bool {
-    const origin = origin_opt orelse return true; // Non-browser CLI clients omit Origin.
-    const host = host_opt orelse return false;
-    const scheme_sep = mem.find(u8, origin, "://") orelse return false;
-    if (!mem.eql(u8, origin[0..scheme_sep], "http") and !mem.eql(u8, origin[0..scheme_sep], "https")) return false;
-    const rest = origin[scheme_sep + 3 ..];
-    const authority_end = mem.findAny(u8, rest, "/?#") orelse rest.len;
-    const origin_host = rest[0..authority_end];
-    if (origin_host.len == 0 or authority_end != rest.len) return false;
-    if (mem.findScalar(u8, origin_host, '@') != null) return false;
-    const origin_authority = parseHostAuthority(origin_host) orelse return false;
-    const request_authority = parseHostAuthority(host) orelse return false;
-    const default_port: u16 = if (mem.eql(u8, origin[0..scheme_sep], "https")) 443 else 80;
-    return ascii.eqlIgnoreCase(origin_authority.name, request_authority.name) and
-        (origin_authority.port orelse default_port) == (request_authority.port orelse default_port);
-}
-
-fn isJsonContentType(ct_opt: ?[]const u8) bool {
-    const ct = ct_opt orelse return false;
-    const semi = mem.findScalar(u8, ct, ';') orelse ct.len;
-    return ascii.eqlIgnoreCase(mem.trim(u8, ct[0..semi], " \t"), "application/json");
-}
-
-fn jsonError(arena: Allocator, message: []const u8) ![]u8 {
-    return std.json.Stringify.valueAlloc(arena, .{ .@"error" = message }, .{});
-}
-
-fn checkBearerToken(auth_header: ?[]const u8, expected: []const u8) bool {
-    const h = auth_header orelse return false;
-    const prefix = "Bearer ";
-    if (h.len < prefix.len or !ascii.eqlIgnoreCase(h[0..prefix.len], prefix)) return false;
-    const token = mem.trim(u8, h[prefix.len..], " \t");
-    if (token.len != expected.len) return false;
-    return mem.eql(u8, token, expected);
-}
-
-fn parseBoolParam(val: ?[]const u8) bool {
-    const v = val orelse return false;
-    return mem.eql(u8, v, "1") or ascii.eqlIgnoreCase(v, "true") or ascii.eqlIgnoreCase(v, "yes");
-}
-
-fn getQueryParam(query: []const u8, key: []const u8) ?[]const u8 {
-    if (query.len == 0) return null;
-    var it = mem.splitScalar(u8, query, '&');
-    while (it.next()) |pair| {
-        const eq = mem.findScalar(u8, pair, '=') orelse continue;
-        if (mem.eql(u8, pair[0..eq], key)) {
-            return pair[eq + 1 ..];
-        }
-    }
-    return null;
-}
-
-pub fn percentDecodePath(arena: Allocator, input: []const u8) ![]u8 {
-    return percentDecodeImpl(arena, input, false);
-}
-
-pub fn percentDecodeQuery(arena: Allocator, input: []const u8) ![]u8 {
-    return percentDecodeImpl(arena, input, true);
-}
-
-fn percentDecodeImpl(arena: Allocator, input: []const u8, plus_as_space: bool) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < input.len) {
-        if (plus_as_space and input[i] == '+') {
-            try out.append(arena, ' ');
-            i += 1;
-        } else if (input[i] == '%' and i + 2 < input.len) {
-            const hi = hexDigit(input[i + 1]);
-            const lo = hexDigit(input[i + 2]);
-            if (hi != null and lo != null) {
-                try out.append(arena, (hi.? << 4) | lo.?);
-                i += 3;
-                continue;
-            }
-            try out.append(arena, input[i]);
-            i += 1;
-        } else {
-            try out.append(arena, input[i]);
-            i += 1;
-        }
-    }
-    return out.toOwnedSlice(arena);
-}
-
-fn hexDigit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
 }
 
 const MockBackend = struct {
@@ -1477,7 +1463,33 @@ const MockBackend = struct {
             .cancel_queue = cancelQueue,
             .send_email = sendEmail,
             .save_draft = saveDraft,
+            .fetch_image = fetchImage,
+            .setup_account = setupAccount,
+            .update_password = updatePassword,
+            .check_account = checkAccount,
         };
+    }
+
+    fn checkAccount(_: *anyopaque, _: Allocator, account: []const u8) !account_setup.CheckResult {
+        if (!mem.eql(u8, account, "gmail")) return error.AccountNotFound;
+        return .{ .account = "gmail", .verified = true };
+    }
+
+    fn updatePassword(_: *anyopaque, _: Allocator, account: []const u8, req: account_setup.PasswordRequest) !account_setup.PasswordResult {
+        if (!mem.eql(u8, account, "gmail")) return error.PasswordUpdateUnsupported;
+        if (req.password.len == 0) return error.InvalidAppPassword;
+        return .{ .account = "gmail", .saved = true, .verified = true, .store = "keychain" };
+    }
+
+    fn setupAccount(_: *anyopaque, _: Allocator, req: account_setup.Request) !account_setup.Result {
+        if (req.provider != .icloud or !mem.eql(u8, req.email, "login@icloud.com") or
+            !mem.eql(u8, req.from_email orelse "", "alias@example.com")) return error.InvalidEmail;
+        return .{ .account = "icloud", .ready = true, .first_account = true };
+    }
+
+    fn fetchImage(_: *anyopaque, _: Allocator, url: []const u8) !remote_image.Image {
+        if (!mem.eql(u8, url, "http://example.com/image.png")) return error.BlockedImageAddress;
+        return .{ .bytes = "\x89PNG\r\n\x1a\n", .content_type = "image/png" };
     }
 
     fn resolve(account: ?[]const u8) ![]const u8 {
@@ -1621,6 +1633,22 @@ test "parseRoute handles read, search, write, and queue routes" {
 
     try std.testing.expect((try parseRoute(arena, "/health", .GET)) == .health);
     try std.testing.expect((try parseRoute(arena, "/accounts", .GET)) == .accounts);
+    try std.testing.expect((try parseRoute(arena, "/oauth/start", .POST)) == .oauth_start);
+    const callback = try parseRoute(arena, "/oauth/callback?state=fixture&code=a%2Fb%2Bc", .GET);
+    try std.testing.expectEqualStrings("fixture", callback.oauth_callback.state);
+    try std.testing.expectEqualStrings("a/b+c", callback.oauth_callback.code.?);
+    try std.testing.expect(validOAuthRedirect("http://127.0.0.1:3579/oauth/callback", 3579, ""));
+    try std.testing.expect(!validOAuthRedirect("http://other.example.com/oauth/callback", 3579, "other.example.com"));
+    try std.testing.expect(validOAuthRedirect("https://mail.example.com/oauth/callback", 3579, "mail.example.com"));
+    try std.testing.expect(!validOAuthRedirect("https://unknown.example.com/oauth/callback", 3579, "mail.example.com"));
+    const pim_list = try parseRoute(arena, "/pim/contacts?collection=icloud%2Fcards&q=A%20B&limit=10&offset=5", .GET);
+    try std.testing.expectEqual(pim.Kind.contacts, pim_list.pim_list.kind);
+    try std.testing.expectEqualStrings("icloud/cards", pim_list.pim_list.collection.?);
+    try std.testing.expectEqualStrings("A B", pim_list.pim_list.query.?);
+    try std.testing.expectEqual(@as(usize, 5), pim_list.pim_list.offset);
+    const pim_detail = try parseRoute(arena, "/pim/calendar/42", .GET);
+    try std.testing.expectEqual(@as(u64, 42), pim_detail.pim_detail.id);
+    try std.testing.expect((try parseRoute(arena, "/pim/calendar?limit=201", .GET)) == .bad_request);
 
     const sync_r = try parseRoute(arena, "/accounts/icloud/sync?queue_only=1", .POST);
     try std.testing.expectEqualStrings("icloud", sync_r.sync.account.?);
@@ -1694,6 +1722,67 @@ test "dispatch handles UI, read, search, flags, move, delete, queue, and CSRF" {
 
     const unauth = try dispatch(arena, .GET, "/accounts", "", .{}, "secret", b);
     try std.testing.expectEqual(http.Status.unauthorized, unauth.status);
+    try std.testing.expectEqual(http.Status.unauthorized, (try dispatch(arena, .POST, "/oauth/start", "{}", .{}, "secret", b)).status);
+    try std.testing.expectEqual(http.Status.unauthorized, (try dispatch(arena, .GET, "/oauth/status?state=fixture", "", .{}, "secret", b)).status);
+    try std.testing.expectEqual(http.Status.service_unavailable, (try dispatch(arena, .GET, "/oauth/callback?state=fixture&code=fixture", "", .{}, "secret", b)).status);
+    try std.testing.expectEqual(http.Status.unauthorized, (try dispatch(arena, .GET, "/pim/contacts", "", .{}, "secret", b)).status);
+    try std.testing.expectEqual(http.Status.method_not_allowed, (try dispatch(arena, .GET, "/pim/sync", "", auth, "secret", b)).status);
+    try std.testing.expectEqual(http.Status.forbidden, (try dispatch(arena, .POST, "/pim/sync", "{\"account\":\"icloud\"}", .{
+        .authorization = "Bearer secret",
+        .content_type = "application/json",
+        .origin = "https://evil.example",
+        .host = "mail.example.com",
+    }, "secret", b)).status);
+
+    const image_body = "{\"url\":\"http://example.com/image.png\"}";
+    const blocked_image = try dispatch(arena, .POST, "/image-proxy", image_body, .{}, "secret", b);
+    try std.testing.expectEqual(http.Status.unauthorized, blocked_image.status);
+    const image_get = try dispatch(arena, .GET, "/image-proxy", "", auth, "secret", b);
+    try std.testing.expectEqual(http.Status.method_not_allowed, image_get.status);
+    const image_csrf = try dispatch(arena, .POST, "/image-proxy", image_body, .{
+        .authorization = "Bearer secret",
+        .content_type = "application/json",
+        .origin = "https://evil.example",
+        .host = "mail.example.com",
+    }, "secret", b);
+    try std.testing.expectEqual(http.Status.forbidden, image_csrf.status);
+    const image = try dispatch(arena, .POST, "/image-proxy", image_body, auth, "secret", b);
+    try std.testing.expectEqual(http.Status.ok, image.status);
+    try std.testing.expectEqualStrings("image/png", image.content_type);
+    try std.testing.expectEqualStrings("\x89PNG\r\n\x1a\n", image.body);
+
+    const setup_body = "{\"provider\":\"icloud\",\"email\":\"login@icloud.com\",\"app_password\":\"test-secret\",\"from_email\":\"alias@example.com\"}";
+    const setup_unauth = try dispatch(arena, .POST, "/setup", setup_body, .{}, "secret", b);
+    try std.testing.expectEqual(http.Status.unauthorized, setup_unauth.status);
+    const setup_bad = try dispatch(arena, .POST, "/setup", "{}", auth, "secret", b);
+    try std.testing.expectEqual(http.Status.bad_request, setup_bad.status);
+    const setup = try dispatch(arena, .POST, "/setup", setup_body, auth, "secret", b);
+    try std.testing.expectEqual(http.Status.ok, setup.status);
+    try std.testing.expect(mem.find(u8, setup.body, "\"ready\":true") != null);
+    try std.testing.expect(mem.find(u8, setup.body, "test-secret") == null);
+
+    const pw_unauth = try dispatch(arena, .POST, "/accounts/gmail/password", "{\"password\":\"new-app-pw\"}", .{}, "secret", b);
+    try std.testing.expectEqual(http.Status.unauthorized, pw_unauth.status);
+    const pw_ct = try dispatch(arena, .POST, "/accounts/gmail/password", "{\"password\":\"new-app-pw\"}", .{
+        .authorization = "Bearer secret",
+        .content_type = "text/plain",
+    }, "secret", b);
+    try std.testing.expectEqual(http.Status.unsupported_media_type, pw_ct.status);
+    const pw_bad = try dispatch(arena, .POST, "/accounts/gmail/password", "{}", auth, "secret", b);
+    try std.testing.expectEqual(http.Status.bad_request, pw_bad.status);
+    const pw_unsupported = try dispatch(arena, .POST, "/accounts/icloud/password", "{\"password\":\"new-app-pw\"}", auth, "secret", b);
+    try std.testing.expectEqual(http.Status.unprocessable_entity, pw_unsupported.status);
+    const pw_ok = try dispatch(arena, .POST, "/accounts/gmail/password", "{\"password\":\"new-app-pw\"}", auth, "secret", b);
+    try std.testing.expectEqual(http.Status.ok, pw_ok.status);
+    try std.testing.expect(mem.find(u8, pw_ok.body, "\"saved\":true") != null);
+    try std.testing.expect(mem.find(u8, pw_ok.body, "\"verified\":true") != null);
+    try std.testing.expect(mem.find(u8, pw_ok.body, "new-app-pw") == null);
+
+    const check_ok = try dispatch(arena, .POST, "/accounts/gmail/check", "", auth, "secret", b);
+    try std.testing.expectEqual(http.Status.ok, check_ok.status);
+    try std.testing.expect(mem.find(u8, check_ok.body, "\"verified\":true") != null);
+    const check_missing = try dispatch(arena, .POST, "/accounts/unknown/check", "", auth, "secret", b);
+    try std.testing.expectEqual(http.Status.not_found, check_missing.status);
 
     const csrf = try dispatch(arena, .POST, "/accounts/icloud/sync", "", .{
         .authorization = "Bearer secret",
@@ -1756,32 +1845,6 @@ test "dispatch handles UI, read, search, flags, move, delete, queue, and CSRF" {
     try std.testing.expect(mem.find(u8, draft_resp.body, "\"draft\":true") != null);
 }
 
-test "isLoopbackHost and normalizeListenHost validate loopback addresses strictly" {
-    try std.testing.expect(isLoopbackHost("localhost"));
-    try std.testing.expect(isLoopbackHost("LOCALHOST"));
-    try std.testing.expect(isLoopbackHost("127.0.0.1"));
-    try std.testing.expect(isLoopbackHost("127.0.0.2"));
-    try std.testing.expect(isLoopbackHost("127.255.255.254"));
-    try std.testing.expect(isLoopbackHost("::1"));
-    try std.testing.expect(isLoopbackHost("[::1]"));
-    try std.testing.expect(isLoopbackHost("[0:0:0:0:0:0:0:1]"));
-
-    try std.testing.expect(!isLoopbackHost(""));
-    try std.testing.expect(!isLoopbackHost("127.evil.com"));
-    try std.testing.expect(!isLoopbackHost("127.0.0"));
-    try std.testing.expect(!isLoopbackHost("127.0.0.256"));
-    try std.testing.expect(!isLoopbackHost("[::1"));
-    try std.testing.expect(!isLoopbackHost("::1]"));
-    try std.testing.expect(!isLoopbackHost("[::2]"));
-    try std.testing.expect(!isLoopbackHost("0.0.0.0"));
-    try std.testing.expect(!isLoopbackHost("192.168.1.1"));
-
-    try std.testing.expectEqualStrings("127.0.0.1", normalizeListenHost("localhost"));
-    try std.testing.expectEqualStrings("127.0.0.1", normalizeListenHost("LOCALHOST"));
-    try std.testing.expectEqualStrings("::1", normalizeListenHost("[::1]"));
-    try std.testing.expectEqualStrings("127.0.0.1", normalizeListenHost("127.0.0.1"));
-}
-
 test "dispatch handles HEAD and GET /events with Bearer or query token" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1810,20 +1873,6 @@ test "dispatch handles HEAD and GET /events with Bearer or query token" {
     try std.testing.expectEqual(http.Status.ok, no_token.status);
 }
 
-test "checkSameOrigin rejects userinfo, query/fragment bypasses, and empty scheme" {
-    try std.testing.expect(checkSameOrigin("http://127.0.0.1:3579", "127.0.0.1:3579"));
-    try std.testing.expect(!checkSameOrigin("http://127.0.0.1:3579/path", "127.0.0.1:3579"));
-    try std.testing.expect(!checkSameOrigin("http://127.0.0.1:3579?q=1", "127.0.0.1:3579"));
-    try std.testing.expect(!checkSameOrigin("http://127.0.0.1:3579#frag", "127.0.0.1:3579"));
-
-    try std.testing.expect(!checkSameOrigin("http://evil@127.0.0.1:3579", "127.0.0.1:3579"));
-    try std.testing.expect(!checkSameOrigin("http://127.0.0.1:3579@evil.com", "127.0.0.1:3579"));
-    try std.testing.expect(!checkSameOrigin("http://evil.com?127.0.0.1:3579", "127.0.0.1:3579"));
-    try std.testing.expect(!checkSameOrigin("http://evil.com#127.0.0.1:3579", "127.0.0.1:3579"));
-    try std.testing.expect(!checkSameOrigin("://127.0.0.1:3579", "127.0.0.1:3579"));
-    try std.testing.expect(!checkSameOrigin("null", "127.0.0.1:3579"));
-}
-
 test "backendErrorResponse maps SQL, object hash, and send config errors accurately" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1836,23 +1885,6 @@ test "backendErrorResponse maps SQL, object hash, and send config errors accurat
     try std.testing.expect(mem.find(u8, send_cfg.body, "config.toml") != null);
     try std.testing.expectEqual(http.Status.not_found, (try backendErrorResponse(arena, neverest.StoreError.BodyNotHydrated)).status);
     try std.testing.expectEqual(http.Status.bad_gateway, (try backendErrorResponse(arena, neverest.StoreError.SqliteFailed)).status);
-}
-
-test "TimedStreamReader times out stalled sockets cleanly without panicking" {
-    const io = std.testing.io;
-    const listen_addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try listen_addr.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
-
-    var client_stream = try listener.socket.address.connect(io, .{ .mode = .stream });
-    defer client_stream.close(io);
-    var server_stream = try listener.accept(io);
-    defer server_stream.close(io);
-
-    var buf: [256]u8 = undefined;
-    var reader = TimedStreamReader.init(server_stream, io, &buf, 50);
-    try std.testing.expectError(error.ReadFailed, reader.interface.peek(1));
-    try std.testing.expect(reader.timed_out);
 }
 
 test "serveConnection handles HEAD /events, security headers, >64KiB body, and 413 payload too large" {

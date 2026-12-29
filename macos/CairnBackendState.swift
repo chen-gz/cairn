@@ -1,6 +1,22 @@
 import Foundation
 import Darwin
 
+/// Only allow schemes that the email reader supports, even when a URL is
+/// received through WebKit's native message bridge.
+func externalEmailURL(_ raw: String) -> URL? {
+    guard let url = URL(string: raw),
+          let scheme = url.scheme?.lowercased() else { return nil }
+    switch scheme {
+    case "http", "https":
+        guard let host = url.host, !host.isEmpty else { return nil }
+    case "mailto":
+        break
+    default:
+        return nil
+    }
+    return url
+}
+
 func cairnConfigDirectory(
     environment: [String: String] = ProcessInfo.processInfo.environment,
     home: URL = FileManager.default.homeDirectoryForCurrentUser

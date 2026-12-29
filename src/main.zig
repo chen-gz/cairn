@@ -233,6 +233,29 @@ pub fn main(init: std.process.Init) !void {
     const env = init.environ_map;
 
     const args = try init.minimal.args.toSlice(arena);
+    // Neverest and Carillon invoke this local helper for a fresh OAuth access
+    // token. It never starts a web server or extracts the embedded programs.
+    if (args.len > 1 and std.mem.eql(u8, args[1], "--oauth-token")) {
+        if (args.len != 4) {
+            std.log.err("usage: cairn --oauth-token <gmail|outlook> <email>", .{});
+            std.process.exit(1);
+        }
+        const provider = std.meta.stringToEnum(cairn.cairn_config.Provider, args[2]) orelse {
+            std.log.err("unsupported OAuth provider", .{});
+            std.process.exit(1);
+        };
+        const root = try cairn.cairn_config.directory(arena, env.get("HOME") orelse "", env.get("XDG_CONFIG_HOME") orelse "");
+        const token = cairn.oauth.accessToken(arena, io, root, provider, args[3]) catch |err| {
+            std.log.err("OAuth credentials unavailable: {s}; authorize the account in Cairn", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        var buf: [4096]u8 = undefined;
+        var output: Io.File.Writer = .init(.stdout(), io, &buf);
+        try output.interface.writeAll(token);
+        try output.interface.writeByte('\n');
+        try output.interface.flush();
+        return;
+    }
     var err_detail: []const u8 = "";
     const parsed = parseCli(arena, io, args, .{
         .neverest_store = env.get("NEVEREST_STORE"),
@@ -315,9 +338,11 @@ pub fn main(init: std.process.Init) !void {
             defer dir.close(io);
             try extractExecutable(io, dir, "neverest", @embedFile("embedded_neverest"));
             try extractExecutable(io, dir, "himalaya", @embedFile("embedded_himalaya"));
+            try extractExecutable(io, dir, "carillon", @embedFile("embedded_carillon"));
             var embedded_cfg = cfg;
             embedded_cfg.neverest_bin = try std.fs.path.join(arena, &.{ directory, "neverest" });
             embedded_cfg.himalaya_bin = try std.fs.path.join(arena, &.{ directory, "himalaya" });
+            embedded_cfg.carillon_bin = try std.fs.path.join(arena, &.{ directory, "carillon" });
             try cairn.server.run(gpa, io, embedded_cfg);
         },
     }

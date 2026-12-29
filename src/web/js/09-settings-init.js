@@ -73,15 +73,457 @@
   window.addEventListener("cairn:desktop-settings", () => renderDesktopSettings());
   renderDesktopSettings();
 
+  let passwordBusy = false;
+  let passwordTargetAccount = "";
+  let passwordTargetStore = "keychain";
+
+  function storeLabel(store) {
+    if (store === "keychain") return "macOS Keychain";
+    if (store === "keyring") return "Secret Service";
+    if (store === "file") return "File-backed";
+    if (store === "command") return "Custom command";
+    if (store === "oauth") return "OAuth";
+    return "Externally managed";
+  }
+
+  function setPasswordMessage(message, error = false) {
+    const status = $("updatePasswordStatus");
+    status.textContent = message;
+    status.dataset.error = String(error);
+  }
+
+  function setPasswordBusy(busy) {
+    passwordBusy = busy;
+    $("updatePasswordForm").querySelectorAll("input, button").forEach(el => { el.disabled = busy; });
+    $("closePasswordBtn").disabled = busy;
+    if (!busy && state.syncing) {
+      $("submitPasswordBtn").disabled = true;
+      $("retryPasswordCheckBtn").disabled = true;
+    }
+  }
+
+  function closePasswordModal() {
+    if (passwordBusy) return;
+    $("updatePasswordInput").value = "";
+    $("retryPasswordCheckBtn").hidden = true;
+    setPasswordMessage("");
+    $("passwordModal").hidden = true;
+  }
+
+  function openPasswordModal(account, store) {
+    passwordTargetAccount = account;
+    passwordTargetStore = store || "keychain";
+    $("settingsModal").hidden = true;
+    $("updatePasswordAccount").value = account;
+    $("updatePasswordInput").value = "";
+    $("retryPasswordCheckBtn").hidden = true;
+    const label = storeLabel(passwordTargetStore);
+    $("submitPasswordBtn").textContent = `Save to ${label}`;
+    $("updatePasswordHint").textContent = `Saved directly to ${label}, never as plaintext.`;
+    const syncing = Boolean(state.syncing);
+    $("submitPasswordBtn").disabled = syncing;
+    setPasswordMessage(syncing ? "Sync is currently running. Wait for it to finish before updating the password." : "", syncing);
+    $("passwordModal").hidden = false;
+    if (!syncing) $("updatePasswordInput").focus();
+  }
+
+  async function retryPasswordCheck() {
+    if (passwordBusy || state.syncing || !passwordTargetAccount) {
+      setPasswordMessage("Wait for the current sync or setup operation to finish.", true);
+      return;
+    }
+    setPasswordBusy(true);
+    setPasswordMessage(`Checking ${passwordTargetAccount} connection…`);
+    try {
+      const result = await enqueueWrite(() => api(`/accounts/${encodeURIComponent(passwordTargetAccount)}/check`, {
+        method: "POST",
+      }));
+      if (result.verified) {
+        setStatus(`Connection verified for ${result.account}`, "ok");
+        setPasswordBusy(false);
+        closePasswordModal();
+      } else {
+        setPasswordMessage("Provider connection check still failed. Verify the app password and network connection.", true);
+      }
+    } catch (err) {
+      setPasswordMessage(err.message, true);
+    } finally {
+      setPasswordBusy(false);
+    }
+  }
+
+  async function submitPasswordUpdate(e) {
+    e.preventDefault();
+    if (passwordBusy || state.syncing) {
+      setPasswordMessage("Wait for the current sync or setup operation to finish.", true);
+      return;
+    }
+    if (window.isSecureContext === false && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) {
+      setPasswordMessage("Open Cairn over HTTPS or on your local computer to update credentials.", true);
+      return;
+    }
+    const password = $("updatePasswordInput").value;
+    if (!password.trim()) {
+      setPasswordMessage("Enter a new app password.", true);
+      return;
+    }
+    setPasswordBusy(true);
+    $("retryPasswordCheckBtn").hidden = true;
+    setPasswordMessage(`Updating ${storeLabel(passwordTargetStore)} and checking connection…`);
+    try {
+      const result = await enqueueWrite(() => api(`/accounts/${encodeURIComponent(passwordTargetAccount)}/password`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password }),
+      }));
+      if (result.verified) {
+        setStatus(`Updated password for ${result.account}`, "ok");
+        setPasswordBusy(false);
+        closePasswordModal();
+      } else {
+        $("retryPasswordCheckBtn").hidden = false;
+        setPasswordMessage(`Saved to ${storeLabel(result.store)}, but the provider connection check failed. You can retry the connection check below without re-entering the password.`, true);
+      }
+    } catch (err) {
+      setPasswordMessage(err.message, true);
+    } finally {
+      $("updatePasswordInput").value = "";
+      setPasswordBusy(false);
+    }
+  }
+
+  async function loadSettingsAccounts() {
+    const list = $("settingsAccountsList");
+    if (!list) return;
+    try {
+      const status = await api("/setup");
+      const items = status.accounts || [];
+      if (!items.length) {
+        list.hidden = true;
+        list.replaceChildren();
+        return;
+      }
+      list.replaceChildren();
+      for (const acc of items) {
+        const row = document.createElement("div");
+        row.className = "settings-account-row";
+        const info = document.createElement("div");
+        info.className = "settings-account-info";
+        const name = document.createElement("div");
+        name.className = "settings-account-name";
+        name.textContent = acc.name;
+        const meta = document.createElement("div");
+        meta.className = "settings-account-meta";
+        const srcLabel = acc.source === "declarative" ? "Declarative" : acc.source === "local" ? "In-app" : "External";
+        meta.textContent = `${storeLabel(acc.store)} · ${srcLabel}`;
+        info.append(name, meta);
+        row.appendChild(info);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = acc.can_update_password ? "Change password" : "Read-only";
+        btn.disabled = !acc.can_update_password;
+        if (acc.can_update_password) {
+          btn.addEventListener("click", () => openPasswordModal(acc.name, acc.store));
+        } else {
+          btn.title = "Only Keychain / Secret Service accounts can be updated from the UI.";
+        }
+        if (acc.can_update_password) row.appendChild(btn);
+        if (acc.provider === "gmail" || acc.provider === "outlook") {
+          const oauthBtn = document.createElement("button");
+          oauthBtn.type = "button";
+          oauthBtn.textContent = acc.oauth ? "Reauthorize" : "OAuth";
+          oauthBtn.addEventListener("click", async () => {
+            await openSetupModal();
+            $("setupProvider").value = acc.provider;
+            $("setupAuthMethod").value = "oauth";
+            $("setupEmail").value = acc.email || "";
+            $("setupContacts").checked = Boolean(acc.sync_contacts);
+            $("setupCalendar").checked = Boolean(acc.sync_calendar);
+            updateSetupProvider();
+          });
+          row.appendChild(oauthBtn);
+        } else if (!acc.can_update_password) row.appendChild(btn);
+        list.appendChild(row);
+      }
+      list.hidden = false;
+    } catch {
+      list.hidden = true;
+    }
+  }
+
+  $("closePasswordBtn").addEventListener("click", closePasswordModal);
+  $("retryPasswordCheckBtn").addEventListener("click", retryPasswordCheck);
+  $("passwordModal").addEventListener("click", (e) => {
+    if (e.target === $("passwordModal")) closePasswordModal();
+  });
+  $("updatePasswordForm").addEventListener("submit", submitPasswordUpdate);
+
   $("settingsBtn").addEventListener("click", () => {
     setMobileDrawerOpen(false);
     renderThemeOptions();
     renderDesktopSettings();
     $("settingsModal").hidden = false;
+    loadSettingsAccounts();
   });
   $("closeSettingsBtn").addEventListener("click", () => { $("settingsModal").hidden = true; });
   $("settingsModal").addEventListener("click", (e) => {
     if (e.target === $("settingsModal")) $("settingsModal").hidden = true;
+  });
+
+  let setupBusy = false;
+  let setupPollTimer = null;
+  let setupOAuthFlow = null;
+  let setupOAuthTimer = null;
+
+  function setSetupMessage(message, error = false) {
+    const status = $("setupStatus");
+    status.textContent = message;
+    status.dataset.error = String(error);
+  }
+
+  function setupUsesOAuth() {
+    const provider = $("setupProvider").value;
+    return provider === "outlook" || (provider === "gmail" && $("setupAuthMethod").value === "oauth");
+  }
+
+  function updateSetupProvider() {
+    const provider = $("setupProvider").value;
+    const icloud = provider === "icloud";
+    const oauth = setupUsesOAuth();
+    $("setupEmailLabel").textContent = icloud ? "Primary iCloud email address" : "Email address";
+    $("setupEmail").placeholder = icloud ? "you@icloud.com" : provider === "outlook" ? "you@outlook.com" : "you@gmail.com";
+    $("setupSenderField").hidden = !icloud;
+    $("setupAuthField").hidden = provider !== "gmail";
+    $("setupPasswordField").hidden = oauth;
+    $("setupPassword").required = !oauth;
+    $("setupOAuthField").hidden = !oauth;
+    $("setupPimField").hidden = !icloud && !oauth;
+    $("submitSetupBtn").textContent = oauth ? "Start OAuth sign-in" : "Connect account";
+    if (oauth) $("setupPassword").value = "";
+    if (!icloud) $("setupSender").value = "";
+  }
+
+  function clearOAuthFlow() {
+    setupOAuthFlow = null;
+    clearTimeout(setupOAuthTimer);
+    setupOAuthTimer = null;
+    $("setupOAuthAuthorizeBtn").hidden = true;
+    $("setupOAuthClientSecret").value = "";
+  }
+
+  function setSetupBusy(busy) {
+    setupBusy = busy;
+    $("accountSetupForm").querySelectorAll("input, select, button").forEach(el => { el.disabled = busy; });
+    $("setupPendingAccount").disabled = busy;
+    $("initializeAccountBtn").disabled = busy;
+    $("closeSetupBtn").disabled = busy;
+  }
+
+  function closeSetupModal() {
+    if (setupBusy) return;
+    clearTimeout(setupPollTimer);
+    setupPollTimer = null;
+    $("setupPassword").value = "";
+    clearOAuthFlow();
+    $("setupModal").hidden = true;
+  }
+
+  async function refreshSetupPending(extraAccount = null) {
+    const status = await api("/setup");
+    const names = new Set(status.pending || []);
+    if (extraAccount) names.add(extraAccount);
+    const select = $("setupPendingAccount");
+    select.replaceChildren();
+    for (const name of names) {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name;
+      select.appendChild(option);
+    }
+    $("setupPending").hidden = names.size === 0;
+    if (names.size && state.accounts.length === 0 && !setupPollTimer) {
+      setupPollTimer = setTimeout(checkSetupProgress, 2000);
+    }
+  }
+
+  async function checkSetupProgress() {
+    setupPollTimer = null;
+    if ($("setupModal").hidden) return;
+    if (!setupBusy && !$("setupEmail").value && !$("setupPassword").value) {
+      try {
+        await loadAccounts();
+        if (state.accounts.length) {
+          closeSetupModal();
+          await selectAccount(state.accounts[0].name);
+          appInitialized = true;
+          connectEventStream();
+          setStatus("Account ready", "ok");
+          return;
+        }
+      } catch {}
+    }
+    if (!state.accounts.length) setupPollTimer = setTimeout(checkSetupProgress, 2500);
+  }
+
+  async function openSetupModal() {
+    setMobileDrawerOpen(false);
+    $("settingsModal").hidden = true;
+    $("setupModal").hidden = false;
+    updateSetupProvider();
+    setSetupMessage("");
+    try {
+      await refreshSetupPending();
+    } catch (err) {
+      setSetupMessage(err.message, true);
+    }
+  }
+
+  function setupPayload(provider, email, password, sender, contacts = false, calendar = false) {
+    return {
+      provider,
+      email: email.trim(),
+      app_password: password,
+      from_email: provider === "icloud" && sender.trim() ? sender.trim() : null,
+      sync_contacts: provider === "icloud" && contacts,
+      sync_calendar: provider === "icloud" && calendar,
+    };
+  }
+
+  async function submitAccountSetup(path, payload) {
+    if (setupBusy || state.syncing) {
+      setSetupMessage("Wait for the current sync or account setup to finish.", true);
+      return;
+    }
+    if (window.isSecureContext === false && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) {
+      setSetupMessage("Open Cairn over HTTPS or on your local computer to enter account credentials.", true);
+      return;
+    }
+    setSetupBusy(true);
+    setSetupMessage("Checking provider and initializing mailboxes…");
+    let firstSync = false;
+    try {
+      const result = await enqueueWrite(() => api(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }));
+      if (!result.ready) {
+        setSetupMessage("Configuration saved. Mailbox initialization is incomplete. Retry using Initialize.", true);
+        await refreshSetupPending(result.account);
+        return;
+      }
+      await loadAccounts();
+      await selectAccount(result.account);
+      appInitialized = true;
+      connectEventStream();
+      await refreshUnifiedInboxCounts();
+      firstSync = result.first_account;
+      setStatus("Account ready", "ok");
+      setSetupBusy(false);
+      $("accountSetupForm").reset();
+      closeSetupModal();
+    } catch (err) {
+      setSetupMessage(err.message, true);
+      try { await refreshSetupPending(); } catch {}
+    } finally {
+      $("setupPassword").value = "";
+      setSetupBusy(false);
+    }
+    // A new, empty store can safely download its first account automatically.
+    // Existing accounts keep their pending local operations until normal sync.
+    if (firstSync) await runSync(false);
+  }
+
+  async function startOAuthSetup() {
+    if (setupBusy || state.syncing) return;
+    if (window.isSecureContext === false && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) {
+      setSetupMessage("Open Cairn over HTTPS or on your local computer to authorize an account.", true);
+      return;
+    }
+    const payload = {
+      provider: $("setupProvider").value,
+      email: $("setupEmail").value.trim(),
+      sync_contacts: $("setupContacts").checked,
+      sync_calendar: $("setupCalendar").checked,
+      client_id: $("setupOAuthClientId").value.trim() || null,
+      client_secret: $("setupOAuthClientSecret").value || null,
+    };
+    clearOAuthFlow();
+    setSetupBusy(true);
+    setSetupMessage("Preparing OAuth authorization…");
+    try {
+      const flow = await api("/oauth/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      setupOAuthFlow = flow;
+      $("setupOAuthAuthorizeBtn").hidden = false;
+      setSetupMessage("Open the authorization page and approve access. Cairn will continue automatically.");
+      setupOAuthTimer = setTimeout(pollOAuthSetup, 1500);
+    } catch (error) {
+      setSetupMessage(error.message, true);
+    } finally {
+      setSetupBusy(false);
+    }
+  }
+
+  async function pollOAuthSetup() {
+    const flow = setupOAuthFlow;
+    if (!flow || $("setupModal").hidden) return;
+    let firstSync = false;
+    try {
+      const result = await api("/oauth/status?state=" + encodeURIComponent(flow.state));
+      if (setupOAuthFlow !== flow) return;
+      if (result.phase === "pending" || result.phase === "processing") {
+        if (result.phase === "processing") setSetupMessage("Checking authorization and initializing the account…");
+        setupOAuthTimer = setTimeout(pollOAuthSetup, 1500);
+        return;
+      }
+      clearOAuthFlow();
+      if (result.phase !== "success") {
+        setSetupMessage(result.message || "Authorization was not completed.", true);
+        return;
+      }
+      if (!result.ready) {
+        setSetupMessage("OAuth credentials saved. Retry mailbox initialization using Initialize.", true);
+        await refreshSetupPending(result.account);
+        return;
+      }
+      await loadAccounts();
+      await selectAccount(result.account);
+      appInitialized = true;
+      connectEventStream();
+      await refreshUnifiedInboxCounts();
+      firstSync = result.first_account;
+      setStatus("Account authorized", "ok");
+      $("accountSetupForm").reset();
+      closeSetupModal();
+    } catch (error) {
+      if (setupOAuthFlow !== flow && setupOAuthFlow !== null) return;
+      clearOAuthFlow();
+      setSetupMessage(error.message, true);
+    }
+    if (firstSync) await runSync(false);
+  }
+
+  $("addAccountBtn").addEventListener("click", openSetupModal);
+  $("setupAccountBtn").addEventListener("click", openSetupModal);
+  $("setupProvider").addEventListener("change", () => { clearOAuthFlow(); updateSetupProvider(); });
+  $("setupAuthMethod").addEventListener("change", () => { clearOAuthFlow(); updateSetupProvider(); });
+  $("closeSetupBtn").addEventListener("click", closeSetupModal);
+  $("setupModal").addEventListener("click", e => { if (e.target === $("setupModal")) closeSetupModal(); });
+  $("accountSetupForm").addEventListener("submit", e => {
+    e.preventDefault();
+    if (setupUsesOAuth()) startOAuthSetup();
+    else submitAccountSetup("/setup", setupPayload($("setupProvider").value, $("setupEmail").value, $("setupPassword").value, $("setupSender").value, $("setupContacts").checked, $("setupCalendar").checked));
+  });
+  $("setupOAuthAuthorizeBtn").addEventListener("click", () => {
+    if (setupOAuthFlow) openEmailLink(setupOAuthFlow.url);
+  });
+  $("initializeAccountBtn").addEventListener("click", () => {
+    const account = $("setupPendingAccount").value;
+    if (account) submitAccountSetup("/setup/initialize", { account });
   });
 
   $("globalSearchInput").addEventListener("beforeinput", (e) => {
@@ -196,6 +638,13 @@
     liveRefreshPending = false;
     liveRefreshing = true;
     try {
+      if (!state.accounts.length) {
+        await loadAccounts();
+        if (!state.accounts.length) return;
+        appInitialized = true;
+        await selectAccount(state.accounts[0].name);
+        return;
+      }
       const tasks = [
         loadAccounts(),
         loadEmails({ silent: true }),
@@ -288,6 +737,15 @@
     try {
       setStatus("Loading...");
       await loadAccounts();
+      if (!state.accounts.length) {
+        $("emailList").innerHTML = `<div class="empty">Set up an account to get started.</div>`;
+        setStatus("Add an account");
+        appInitialized = true;
+        connectEventStream();
+        const pim = await api("/pim").catch(() => null);
+        if (!pim?.accounts?.length && !pim?.collections?.length) await openSetupModal();
+        return;
+      }
       await loadMailboxes();
       await loadEmails();
       await loadQueue();

@@ -1,7 +1,138 @@
   function buildEmailCsp(allowRemote) {
     return allowRemote
-      ? `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline' https: http:; img-src data: https: http:; font-src data: https: http:; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';">`
+      ? `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline' https: http:; img-src data: blob: https:; font-src data: https: http:; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';">`
       : `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';">`;
+  }
+
+  let readerImageWork = null;
+
+  function cancelReaderImageLoading() {
+    if (!readerImageWork) return;
+    readerImageWork.controller.abort();
+    readerImageWork.objectUrls.forEach(url => URL.revokeObjectURL(url));
+    readerImageWork = null;
+  }
+
+  function httpImageUrl(raw) {
+    const value = raw.trim();
+    if (!/^http:\/\//i.test(value) && !(value.startsWith("//") && location.protocol === "http:")) return null;
+    try {
+      const url = new URL(value, location.href);
+      if (url.protocol !== "http:" || url.username || url.password) return null;
+      url.hash = "";
+      return url.href;
+    } catch {
+      return null;
+    }
+  }
+
+  function imageSourceSpans(value) {
+    const url = httpImageUrl(value);
+    return url ? [{ start: 0, end: value.length, url }] : [];
+  }
+
+  function srcsetImageSpans(value) {
+    const spans = [];
+    let i = 0;
+    while (i < value.length) {
+      while (i < value.length && /[\s,]/.test(value[i])) i++;
+      const start = i;
+      while (i < value.length && !/\s/.test(value[i])) i++;
+      let end = i;
+      while (end > start && value[end - 1] === ",") end--;
+      const url = httpImageUrl(value.slice(start, end));
+      if (url) spans.push({ start, end, url });
+      if (end < i) continue;
+      // The remaining portion is the candidate's width/density descriptor.
+      let depth = 0;
+      while (i < value.length) {
+        const c = value[i++];
+        if (c === "(") depth++;
+        if (c === ")" && depth) depth--;
+        if (c === "," && !depth) break;
+      }
+    }
+    return spans;
+  }
+
+  function cssImageSpans(value) {
+    const spans = [];
+    const urls = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s"'()]+))\s*\)/gi;
+    for (const match of value.matchAll(urls)) {
+      const raw = match[1] ?? match[2] ?? match[3];
+      const url = httpImageUrl(raw);
+      if (url) {
+        const start = match.index + match[0].indexOf(raw, 4);
+        spans.push({ start, end: start + raw.length, url });
+      }
+    }
+    return spans;
+  }
+
+  function replaceImageSpans(value, spans, replacements) {
+    let result = "";
+    let start = 0;
+    for (const span of spans) {
+      result += value.slice(start, span.start) + (replacements.get(span.url) || value.slice(span.start, span.end));
+      start = span.end;
+    }
+    return result + value.slice(start);
+  }
+
+  async function loadHttpImages(iframe, work) {
+    const doc = iframe.contentDocument;
+    if (!doc || work.controller.signal.aborted || !iframe.isConnected) return;
+    const jobs = new Map();
+    const replacements = new Map();
+    function add(value, spans, apply) {
+      if (!spans.length) return;
+      const job = { value, spans, apply };
+      for (const span of spans) {
+        if (!jobs.has(span.url)) jobs.set(span.url, new Set());
+        jobs.get(span.url).add(job);
+      }
+    }
+    function addAttribute(selector, attribute, parse) {
+      for (const element of doc.querySelectorAll(selector)) {
+        const value = element.getAttribute(attribute);
+        if (value !== null) add(value, parse(value), result => element.setAttribute(attribute, result));
+      }
+    }
+    addAttribute("img[src], input[type=image][src]", "src", imageSourceSpans);
+    addAttribute("img[srcset], picture source[srcset]", "srcset", srcsetImageSpans);
+    addAttribute("[background]", "background", imageSourceSpans);
+    addAttribute("video[poster]", "poster", imageSourceSpans);
+    addAttribute("svg image", "href", imageSourceSpans);
+    addAttribute("svg image", "xlink:href", imageSourceSpans);
+    addAttribute("[style]", "style", cssImageSpans);
+    for (const style of doc.querySelectorAll("style")) {
+      const value = style.textContent;
+      add(value, cssImageSpans(value), result => { style.textContent = result; });
+    }
+
+    const urls = Array.from(jobs.keys());
+    let next = 0;
+    async function worker() {
+      while (next < urls.length && !work.controller.signal.aborted && iframe.isConnected) {
+        const url = urls[next++];
+        try {
+          const blob = await api("/image-proxy", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url }),
+            signal: work.controller.signal,
+          }, "blob");
+          if (work.controller.signal.aborted || !iframe.isConnected) return;
+          const objectUrl = URL.createObjectURL(blob);
+          work.objectUrls.push(objectUrl);
+          replacements.set(url, objectUrl);
+          for (const job of jobs.get(url)) job.apply(replaceImageSpans(job.value, job.spans, replacements));
+        } catch {
+          // An unavailable image must not prevent the rest of the email loading.
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, urls.length) }, worker));
   }
 
   function skipWsAndComments(str, idx) {
@@ -56,39 +187,106 @@
     return html.slice(0, injectPos) + csp + html.slice(injectPos);
   }
 
+  function emailLinkURL(rawHref) {
+    const raw = rawHref.trim();
+    if (!/^(https?:\/\/|mailto:)/i.test(raw)) return null;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.hostname ? parsed.href : null;
+      }
+      return parsed.protocol === "mailto:" ? raw : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function nativeEmailLinkBridge() {
+    return window.__cairnDesktop && window.webkit?.messageHandlers?.cairnApp;
+  }
+
+  const EMAIL_LINK_SELECTOR = "a[href], area[href], a[xlink\\:href]";
+
+  function prepareIframeLinks(doc) {
+    const native = Boolean(nativeEmailLinkBridge());
+    for (const link of doc.querySelectorAll(EMAIL_LINK_SELECTOR)) {
+      const raw = (link.getAttribute("href") || link.getAttribute("xlink:href") || "").trim();
+      const internal = raw.startsWith("#");
+      const url = internal ? raw : emailLinkURL(raw);
+      link.removeAttribute("xlink:href");
+      link.removeAttribute("ping");
+      link.removeAttribute("download");
+      if (!url) {
+        link.removeAttribute("href");
+        continue;
+      }
+      link.setAttribute("href", url);
+      // WebKit may suppress event listeners in a script-disabled document.
+      // Native navigation delegates can still intercept a genuine link click.
+      link.setAttribute("target", internal || native ? "_self" : "_blank");
+      link.setAttribute("rel", "noopener noreferrer");
+      link.setAttribute("referrerpolicy", "no-referrer");
+    }
+  }
+
+  function openEmailLink(rawHref) {
+    const url = emailLinkURL(rawHref);
+    if (!url) {
+      setStatus("Blocked invalid or unsafe link URL", "err");
+      return;
+    }
+    const desktop = nativeEmailLinkBridge();
+    if (desktop) {
+      // Opening a popup from the sandboxed email frame is unreliable in
+      // WKWebView. The main frame asks the native app to open the URL instead.
+      desktop.postMessage({ action: "openEmailLink", url });
+      return;
+    }
+    // Create the link in the trusted parent document while the user's click
+    // is still active. The email iframe keeps its restrictive sandbox.
+    const link = document.createElement("a");
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.referrerPolicy = "no-referrer";
+    link.hidden = true;
+    document.body.appendChild(link);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+    }
+  }
+
   function wireIframeLinks(iframe) {
     iframe.addEventListener("load", () => {
       try {
         const doc = iframe.contentDocument;
         if (!doc) return;
+        prepareIframeLinks(doc);
+        // Do not expose popup-capable links until this document is prepared.
+        iframe.inert = false;
+        if (iframe.style) iframe.style.pointerEvents = "";
         doc.addEventListener("keydown", handleKeydown);
         doc.addEventListener("keyup", handleKeyup);
         if (iframe.contentWindow) {
           iframe.contentWindow.addEventListener("blur", stopAllKeyHolds);
         }
-        doc.addEventListener("click", (e) => {
-          const link = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+        const handleLink = e => {
+          const target = e.target?.closest ? e.target : e.target?.parentElement;
+          const link = target?.closest(EMAIL_LINK_SELECTOR);
           if (!link) return;
-          const rawHref = (link.getAttribute("href") || "").trim();
-          if (!rawHref) return;
+          const rawHref = (link.getAttribute("href") || link.getAttribute("xlink:href") || "").trim();
           if (rawHref.startsWith("#")) return; // Keep in-email anchor jumps working.
           e.preventDefault();
           try {
-            if (!/^(https?:\/\/|mailto:)/i.test(rawHref)) {
-              setStatus("Blocked unsafe or relative link URL", "err");
-              return;
-            }
-            const parsed = new URL(rawHref);
-            if (parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "mailto:") {
-              const targetUrl = (parsed.protocol === "mailto:") ? rawHref : parsed.href;
-              window.open(targetUrl, "_blank", "noopener,noreferrer");
-            } else {
-              setStatus(`Blocked unsafe link scheme: ${parsed.protocol}`, "err");
-            }
+            openEmailLink(rawHref);
           } catch {
-            setStatus("Blocked invalid link URL", "err");
+            setStatus("Unable to open link", "err");
           }
-        });
+        };
+        doc.addEventListener("click", e => { if (e.button === 0) handleLink(e); }, true);
+        doc.addEventListener("auxclick", e => { if (e.button === 1) handleLink(e); }, true);
       } catch {}
     });
   }
@@ -153,6 +351,7 @@
   }
 
   function renderReader() {
+    cancelReaderImageLoading();
     const el = $("reader");
     const m = state.currentEmail;
     if (!m) {
@@ -162,7 +361,7 @@
 
     const hasHtml = Boolean(m.html_body);
     const hasText = Boolean(m.text_body);
-    const hasRemoteAssets = hasHtml && /https?:\/\//i.test(m.html_body);
+    const hasRemoteAssets = hasHtml && /https?:\/\/|["'(\s]\/\/[a-z0-9.-]/i.test(m.html_body);
     let mode = state.viewMode;
     if (mode === "html" && !hasHtml && hasText) mode = "text";
     if (mode === "text" && !hasText && hasHtml) mode = "html";
@@ -233,8 +432,16 @@
       const iframe = document.createElement("iframe");
       const supportsNativeDark = useDarkEmail && /prefers-color-scheme:\s*dark/i.test(m.html_body);
       iframe.className = "html-frame" + (useDarkEmail ? (supportsNativeDark ? " dark-email" : " dark-email-invert") : "");
-      // Allow same-origin WITHOUT allow-scripts so keyboard scrolling works while all JS stays blocked.
-      iframe.setAttribute("sandbox", "allow-same-origin");
+      // Keep email scripts and form submissions disabled. Browser tabs may open
+      // the validated links directly when the email document suppresses handlers.
+      const native = Boolean(nativeEmailLinkBridge());
+      iframe.setAttribute("sandbox", native
+        ? "allow-same-origin"
+        : "allow-same-origin allow-popups allow-popups-to-escape-sandbox");
+      if (!native) {
+        iframe.inert = true;
+        iframe.style.pointerEvents = "none";
+      }
       const csp = buildEmailCsp(state.allowRemoteImages);
       // Apply the invert filter on the viewport-sized iframe element (not root `html`)
       // so scrolling stays GPU-accelerated without re-filtering the entire document every frame.
@@ -245,6 +452,15 @@
         : "";
       iframe.srcdoc = injectCsp(m.html_body, csp + darkEmailHead);
       wireIframeLinks(iframe);
+      if (state.allowRemoteImages) {
+        const work = { controller: new AbortController(), objectUrls: [] };
+        readerImageWork = work;
+        iframe.addEventListener("load", () => {
+          // Work in the sandboxed, same-origin document. The remote URL is
+          // fetched by the authenticated backend and replaced by a local blob.
+          loadHttpImages(iframe, work).catch(() => {});
+        }, { once: true });
+      }
       iframe.addEventListener("load", () => {
         try {
           const doc = iframe.contentDocument;

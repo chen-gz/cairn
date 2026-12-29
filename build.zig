@@ -21,6 +21,11 @@ pub fn build(b: *std.Build) void {
         "iconv",
         "Link system iconv for legacy charset transcoding such as GB2312/GBK/GB18030/Big5/Shift_JIS (default: true for native targets)",
     ) orelse target.query.isNative();
+    const bundle_macos_app = b.option(
+        bool,
+        "macos-app",
+        "Bundle zig-out/Cairn.app after building (default: true for native macOS builds)",
+    ) orelse (target.query.isNative() and target.result.os.tag == .macos);
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "use_iconv", use_iconv);
@@ -65,6 +70,13 @@ pub fn build(b: *std.Build) void {
     });
     mod.link_libc = true;
     if (target.result.os.tag == .linux) mod.linkSystemLibrary("m", .{});
+    if (target.result.os.tag == .macos) {
+        if (b.option([]const u8, "macos-sdk", "macOS SDK path for explicit macOS targets")) |sdk| {
+            mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System", "Library", "Frameworks" }) });
+        }
+        mod.linkFramework("Security", .{});
+        mod.linkFramework("CoreFoundation", .{});
+    }
     if (use_iconv) {
         mod.link_libc = true;
         if (target.result.os.tag.isDarwin()) {
@@ -114,8 +126,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    const embedded_neverest = b.option([]const u8, "embedded-neverest", "Override the pinned Neverest executable");
+    const embedded_neverest = b.option([]const u8, "embedded-neverest", "Override the embedded Neverest executable (must support sync --pull-only)");
     const embedded_himalaya = b.option([]const u8, "embedded-himalaya", "Override the pinned Himalaya executable");
+    const embedded_carillon = b.option([]const u8, "embedded-carillon", "Override the pinned Carillon executable");
 
     const platform = b.fmt("{s}-{s}", .{
         @tagName(target.result.cpu.arch),
@@ -127,12 +140,23 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addAnonymousImport("embedded_himalaya", .{
         .root_source_file = prepareEmbeddedCli(b, "himalaya", platform, embedded_himalaya),
     });
+    exe.root_module.addAnonymousImport("embedded_carillon", .{
+        .root_source_file = prepareEmbeddedCli(b, "carillon", platform, embedded_carillon),
+    });
 
     // This declares intent for the executable to be installed into the
     // install prefix when running `zig build` (i.e. when executing the default
     // step). By default the install prefix is `zig-out/` but can be overridden
     // by passing `--prefix` or `-p`.
-    b.installArtifact(exe);
+    const install_exe = b.addInstallArtifact(exe, .{});
+    b.getInstallStep().dependOn(&install_exe.step);
+
+    if (target.result.os.tag == .macos) {
+        const app_step = addMacosApp(b, exe, target, bundle_macos_app);
+        if (bundle_macos_app) {
+            b.getInstallStep().dependOn(app_step);
+        }
+    }
 
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).
@@ -198,11 +222,122 @@ pub fn build(b: *std.Build) void {
     // and reading its source code will allow you to master it.
 }
 
+fn addMacosApp(
+    b: *std.Build,
+    exe: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    _: bool,
+) *std.Build.Step {
+    const min_macos_version = "14.0";
+    const swift_arch = switch (target.result.cpu.arch) {
+        .aarch64 => "arm64",
+        .x86_64 => "x86_64",
+        else => @panic("unsupported macOS architecture for Cairn.app"),
+    };
+    const app_version = @import("build.zig.zon").version;
+
+    const swift_build = b.addSystemCommand(&.{ "swiftc", "-O", "-target" });
+    swift_build.addArg(b.fmt("{s}-apple-macosx{s}", .{ swift_arch, min_macos_version }));
+    swift_build.addArgs(&.{
+        "-framework", "AppKit",
+        "-framework", "WebKit",
+        "-framework", "UserNotifications",
+    });
+    swift_build.addFileArg(b.path("macos/CairnApp.swift"));
+    swift_build.addFileArg(b.path("macos/CairnBackendState.swift"));
+    swift_build.addArg("-o");
+    const swift_exe = swift_build.addOutputFileArg("Cairn");
+
+    const gen_icon = b.addSystemCommand(&.{"swift"});
+    gen_icon.addFileArg(b.path("macos/generate_icon.swift"));
+    const iconset_dir = gen_icon.addOutputDirectoryArg("AppIcon.iconset");
+
+    const iconutil = b.addSystemCommand(&.{ "iconutil", "-c", "icns" });
+    iconutil.addDirectoryArg(iconset_dir);
+    iconutil.addArg("-o");
+    const app_icon = iconutil.addOutputFileArg("AppIcon.icns");
+
+    const plist_files = b.addWriteFiles();
+    const info_plist = plist_files.add("Info.plist", b.fmt(
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        \\<plist version="1.0">
+        \\<dict>
+        \\  <key>CFBundleDevelopmentRegion</key>
+        \\  <string>en</string>
+        \\  <key>CFBundleExecutable</key>
+        \\  <string>Cairn</string>
+        \\  <key>CFBundleIconFile</key>
+        \\  <string>AppIcon</string>
+        \\  <key>CFBundleIdentifier</key>
+        \\  <string>com.cairn.desktop</string>
+        \\  <key>CFBundleInfoDictionaryVersion</key>
+        \\  <string>6.0</string>
+        \\  <key>CFBundleName</key>
+        \\  <string>Cairn</string>
+        \\  <key>CFBundlePackageType</key>
+        \\  <string>APPL</string>
+        \\  <key>CFBundleShortVersionString</key>
+        \\  <string>{s}</string>
+        \\  <key>CFBundleVersion</key>
+        \\  <string>{s}</string>
+        \\  <key>LSMinimumSystemVersion</key>
+        \\  <string>{s}</string>
+        \\  <key>NSHighResolutionCapable</key>
+        \\  <true/>
+        \\  <key>NSAppTransportSecurity</key>
+        \\  <dict>
+        \\    <key>NSAllowsLocalNetworking</key>
+        \\    <true/>
+        \\  </dict>
+        \\</dict>
+        \\</plist>
+        \\
+    , .{ app_version, app_version, min_macos_version }));
+
+    const bundle = b.addSystemCommand(&.{
+        "sh",
+        "-c",
+        \\set -eu
+        \\out="$1"; server="$2"; swift_exe="$3"; icon="$4"; plist="$5"
+        \\rm -rf "$out"
+        \\mkdir -p "$out/Contents/MacOS" "$out/Contents/Resources"
+        \\cp "$server" "$out/Contents/MacOS/cairn-server"
+        \\chmod +x "$out/Contents/MacOS/cairn-server"
+        \\cp "$swift_exe" "$out/Contents/MacOS/Cairn"
+        \\chmod +x "$out/Contents/MacOS/Cairn"
+        \\cp "$icon" "$out/Contents/Resources/AppIcon.icns"
+        \\cp "$plist" "$out/Contents/Info.plist"
+        \\codesign --force --deep --sign - "$out" >/dev/null
+        ,
+        "--",
+    });
+    const app_dir = bundle.addOutputDirectoryArg("Cairn.app");
+    bundle.addArtifactArg(exe);
+    bundle.addFileArg(swift_exe);
+    bundle.addFileArg(app_icon);
+    bundle.addFileArg(info_plist);
+
+    const install_app = b.addInstallDirectory(.{
+        .source_dir = app_dir,
+        .install_dir = .prefix,
+        .install_subdir = "Cairn.app",
+    });
+
+    const app_step = b.step("app", "Bundle macOS Cairn.app");
+    app_step.dependOn(&install_app.step);
+    return &install_app.step;
+}
+
 fn prepareEmbeddedCli(b: *std.Build, name: []const u8, platform: []const u8, source: ?[]const u8) std.Build.LazyPath {
     const prepare = b.addSystemCommand(&.{"bash"});
     prepare.addFileArg(b.path("tools/prepare_embedded_cli.sh"));
     prepare.addArgs(&.{ name, platform });
     const output = prepare.addOutputFileArg(name);
-    if (source) |path| prepare.addFileArg(.{ .cwd_relative = path });
+    if (source) |path| prepare.addFileArg(.{ .cwd_relative = path }) else prepare.addArg("");
+    if (std.mem.eql(u8, name, "neverest")) {
+        prepare.addFileArg(b.path("tools/patches/neverest-pull-only.patch"));
+        prepare.addFileArg(b.path("tools/build_neverest.sh"));
+    }
     return output;
 }

@@ -27,11 +27,11 @@ function harness() {
   const ctx = {
     state, setTimeout, clearTimeout,
     $: id => {
-      if (!nodes.has(id)) nodes.set(id, { hidden: true, innerHTML: "", value: "", focus() {} });
+      if (!nodes.has(id)) nodes.set(id, { hidden: true, innerHTML: "", value: "", dataset: {}, focus() {} });
       return nodes.get(id);
     },
     document: { activeElement: null },
-    cancelAutoRead() {}, clearDeleteArm() {}, setMobileReading() {}, renderEmailList() {},
+    cancelAutoRead() {}, cancelReaderImageLoading() {}, clearDeleteArm() {}, setMobileReading() {}, renderEmailList() {},
     renderReader() {}, scheduleAutoRead() {}, handleMobileBack() {},
     isUntrustedMailbox() { return false; }, isEditableTarget() { return false; },
     shortcutKey(e) { return e.key; }, esc(s) { return s; },
@@ -48,6 +48,247 @@ function harness() {
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const message = id => ({ id, account: "gmail", mailbox: "INBOX", flags: [] });
+
+test("account setup keeps iCloud sending address separate from the login", () => {
+  const { ctx } = harness();
+  vm.runInContext(source("09-settings-init.js", "  function setupPayload(", "  async function submitAccountSetup("), ctx);
+  const icloud = ctx.setupPayload("icloud", " login@icloud.com ", "test-secret", " alias@example.com ");
+  assert.equal(icloud.email, "login@icloud.com");
+  assert.equal(icloud.from_email, "alias@example.com");
+  assert.equal(icloud.app_password, "test-secret");
+  assert.equal(ctx.setupPayload("gmail", "test@gmail.com", "secret", "alias@example.com").from_email, null);
+  assert.equal(ctx.setupPayload("icloud", "login@icloud.com", "secret", "", true, true).sync_contacts, true);
+  assert.equal(ctx.setupPayload("icloud", "login@icloud.com", "secret", "", true, true).sync_calendar, true);
+  assert.equal(ctx.setupPayload("gmail", "test@gmail.com", "secret", "", true, true).sync_calendar, false);
+});
+
+test("Outlook account setup uses OAuth and clears credentials after starting authorization", async () => {
+  const { ctx, requests } = harness();
+  ctx.window = { isSecureContext: true };
+  ctx.setTimeout = () => 1;
+  ctx.clearTimeout = () => {};
+  ctx.$("accountSetupForm").querySelectorAll = () => [];
+  vm.runInContext("let setupBusy = false;\n" + source("09-settings-init.js", "  let setupOAuthFlow", "  function closeSetupModal("), ctx);
+  vm.runInContext(source("09-settings-init.js", "  async function startOAuthSetup(", '  $("addAccountBtn")'), ctx);
+  ctx.$("setupProvider").value = "outlook";
+  ctx.$("setupPassword").value = "app-password";
+  ctx.updateSetupProvider();
+  assert.equal(ctx.setupUsesOAuth(), true);
+  assert.equal(ctx.$("setupPasswordField").hidden, true);
+  assert.equal(ctx.$("setupPassword").value, "");
+  assert.equal(ctx.$("setupOAuthField").hidden, false);
+  assert.equal(ctx.$("setupPimField").hidden, false);
+  ctx.$("setupEmail").value = " me@outlook.com ";
+  ctx.$("setupContacts").checked = true;
+  ctx.$("setupCalendar").checked = false;
+  ctx.$("setupOAuthClientId").value = "test-client";
+  ctx.$("setupOAuthClientSecret").value = "test-secret";
+  const pending = ctx.startOAuthSetup();
+  assert.equal(requests[0].url, "/oauth/start");
+  assert.deepEqual(JSON.parse(requests[0].opts.body), {
+    provider: "outlook", email: "me@outlook.com", sync_contacts: true,
+    sync_calendar: false, client_id: "test-client", client_secret: "test-secret",
+  });
+  assert.equal(ctx.$("setupOAuthClientSecret").value, "");
+  requests[0].resolve({ state: "test-state", url: "https://login.microsoftonline.com/authorize" });
+  await pending;
+  assert.equal(ctx.$("setupOAuthAuthorizeBtn").hidden, false);
+  ctx.clearOAuthFlow();
+  assert.equal(ctx.$("setupOAuthAuthorizeBtn").hidden, true);
+});
+
+test("PIM details unfold contact fields and preserve recurring calendar exceptions", () => {
+  const { ctx } = harness();
+  vm.runInContext(source("08-pim.js", "  function pimDate(", "  function setPimStatus("), ctx);
+  const card = ctx.pimDetailFields("BEGIN:VCARD\r\nFN:Alice\r\nitem1.EMAIL:alice@example.com\r\nNOTE:Long\r\n  note\\nLine two\r\nEND:VCARD", "contacts");
+  assert.equal(card[0].fields.find(field => field.label === "Email").value, "alice@example.com");
+  assert.equal(card[0].fields.find(field => field.label === "Notes").value, "Long note\nLine two");
+  const events = ctx.pimDetailFields("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;TZID=Asia/Shanghai:20261220T090000\r\nRRULE:FREQ=WEEKLY\r\nBEGIN:VALARM\r\nDESCRIPTION:Alarm\r\nEND:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nRECURRENCE-ID:20261227T010000Z\r\nDTSTART:20261227T020000Z\r\nEND:VEVENT\r\nEND:VCALENDAR", "calendar");
+  assert.equal(events.length, 2);
+  assert.equal(events[0].fields.find(field => field.label === "Starts").value, "2026-12-20 09:00 Asia/Shanghai");
+  assert.equal(events[0].fields.find(field => field.label === "Recurrence").value, "FREQ=WEEKLY");
+  assert.equal(events[0].fields.some(field => field.value === "Alarm"), false);
+  assert.equal(events[1].fields.find(field => field.label === "Recurrence exception").value, "2026-12-27 01:00 UTC");
+});
+
+test("email links open through the native bridge or a parent-document anchor", () => {
+  const opened = [], status = [];
+  let nativeMessages = [], currentAnchor;
+  const ctx = {
+    URL,
+    window: { __cairnDesktop: {}, webkit: { messageHandlers: { cairnApp: { postMessage(message) { nativeMessages.push(message); } } } } },
+    document: {
+      createElement(tag) {
+        assert.equal(tag, "a");
+        currentAnchor = { click() { opened.push(this.href); }, remove() { this.removed = true; } };
+        return currentAnchor;
+      },
+      body: { appendChild() {} },
+    },
+    setStatus(message) { status.push(message); },
+    handleKeydown() {}, handleKeyup() {}, stopAllKeyHolds() {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(source("02-reader.js", "  function emailLinkURL(", "  const READER_ICONS ="), ctx);
+  const signed = "https://example.invalid/view?token=a%2Fb%3D&next=%2Fmessage";
+  ctx.openEmailLink(signed);
+  assert.equal(nativeMessages.length, 1);
+  assert.equal(nativeMessages[0].action, "openEmailLink");
+  assert.equal(nativeMessages[0].url, signed);
+  ctx.openEmailLink("javascript:alert(1)");
+  assert.equal(nativeMessages.length, 1);
+  assert.match(status.at(-1), /unsafe/);
+  const makeLink = attributes => ({
+    attributes,
+    getAttribute(name) { return this.attributes[name] ?? null; },
+    setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
+  });
+  const safe = makeLink({ href: signed, target: "_blank", ping: "https://example.invalid/track", download: "bad" });
+  const unsafe = makeLink({ href: "javascript:alert(1)", target: "_blank" });
+  const fragment = makeLink({ href: "#section", target: "_blank" });
+  const links = { querySelectorAll() { return [safe, unsafe, fragment]; } };
+  ctx.prepareIframeLinks(links);
+  assert.equal(safe.attributes.target, "_self");
+  assert.equal(safe.attributes.href, signed);
+  assert.equal(safe.attributes.ping, undefined);
+  assert.equal(safe.attributes.download, undefined);
+  assert.equal(unsafe.attributes.href, undefined);
+  assert.equal(fragment.attributes.target, "_self");
+  ctx.window = {};
+  ctx.prepareIframeLinks(links);
+  assert.equal(safe.attributes.target, "_blank");
+  assert.equal(safe.attributes.rel, "noopener noreferrer");
+  ctx.openEmailLink(signed);
+  assert.deepEqual(opened, [signed]);
+  assert.equal(currentAnchor.target, "_blank");
+  assert.equal(currentAnchor.rel, "noopener noreferrer");
+  assert.equal(currentAnchor.removed, true);
+  ctx.openEmailLink("mailto:alice@example.invalid");
+  assert.equal(opened.at(-1), "mailto:alice@example.invalid");
+  const listeners = {};
+  let load;
+  ctx.wireIframeLinks({
+    contentDocument: { querySelectorAll() { return []; }, addEventListener(name, fn) { listeners[name] = fn; } },
+    addEventListener(name, fn) { assert.equal(name, "load"); load = fn; },
+  });
+  load();
+  let prevented = false;
+  listeners.click({ button: 0, target: { closest: () => ({ getAttribute: () => signed }) }, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(opened.at(-1), signed);
+  prevented = false;
+  listeners.click({ button: 0, target: { closest: () => ({ getAttribute: () => "#section" }) }, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+});
+
+test("password update posts to account password endpoint and clears input", async () => {
+  const { ctx, nodes, requests, statuses } = harness();
+  ctx.enqueueWrite = fn => fn();
+  ctx.setStatus = msg => statuses.push(msg);
+  ctx.state.syncing = false;
+  ctx.window = { isSecureContext: true };
+  ctx.location = { hostname: "127.0.0.1" };
+  ctx.$("updatePasswordForm").querySelectorAll = () => [];
+  vm.runInContext(source("09-settings-init.js", "  let passwordBusy = false;", "  async function loadSettingsAccounts("), ctx);
+  ctx.openPasswordModal("gmail", "keychain");
+  assert.equal(nodes.get("passwordModal").hidden, false);
+  assert.equal(nodes.get("updatePasswordAccount").value, "gmail");
+  nodes.get("updatePasswordInput").value = "new-app-pw";
+  const pending = ctx.submitPasswordUpdate({ preventDefault() {} });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "/accounts/gmail/password");
+  assert.equal(requests[0].opts.method, "POST");
+  assert.deepEqual(JSON.parse(requests[0].opts.body), { password: "new-app-pw" });
+  requests[0].resolve({ account: "gmail", saved: true, verified: true, store: "keychain" });
+  await pending;
+  assert.equal(nodes.get("updatePasswordInput").value, "");
+  assert.equal(nodes.get("passwordModal").hidden, true);
+  assert.match(statuses.at(-1), /Updated password for gmail/);
+});
+
+function imageHarness() {
+  const calls = [];
+  let nextBlob = 0;
+  class TestURL extends URL {
+    static createObjectURL() { return "blob:fixture-" + ++nextBlob; }
+    static revokeObjectURL() {}
+  }
+  const ctx = {
+    URL: TestURL,
+    location: { protocol: "https:", href: "https://mail.example.com/" },
+    api: async (url, opts, responseType) => {
+      calls.push({ url, body: JSON.parse(opts.body), responseType });
+      return new Blob(["image"], { type: "image/png" });
+    },
+    AbortController,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(source("02-reader.js", "  function buildEmailCsp(", "  function skipWsAndComments("), ctx);
+  return { ctx, calls };
+}
+
+test("HTTP image references are replaced without changing HTTPS or inline image candidates", () => {
+  const { ctx } = imageHarness();
+  const srcset = "data:image/png;base64,AAA 1x, http://images.example/a.png 2x, https://images.example/b.png 3x";
+  const replacements = new Map([["http://images.example/a.png", "blob:fixture"]]);
+  assert.equal(ctx.replaceImageSpans(srcset, ctx.srcsetImageSpans(srcset), replacements),
+    "data:image/png;base64,AAA 1x, blob:fixture 2x, https://images.example/b.png 3x");
+  const css = "background-image: url('http://images.example/a.png');";
+  assert.equal(ctx.replaceImageSpans(css, ctx.cssImageSpans(css), replacements), "background-image: url('blob:fixture');");
+  assert.equal(ctx.httpImageUrl("https://images.example/a.png"), null);
+  assert.equal(ctx.httpImageUrl("http://user:password@images.example/a.png"), null);
+  assert.match(ctx.buildEmailCsp(true), /img-src data: blob: https:/);
+  assert.match(ctx.buildEmailCsp(false), /img-src data:;/);
+});
+
+test("reader proxies HTTP images once and leaves HTTPS images alone", async () => {
+  const { ctx, calls } = imageHarness();
+  const image = source => ({
+    src: source,
+    getAttribute(name) { return this[name] ?? null; },
+    setAttribute(name, value) { this[name] = value; },
+  });
+  const first = image("http://images.example/sale.png");
+  const duplicate = image("http://images.example/sale.png");
+  const secure = image("https://images.example/secure.png");
+  const iframe = {
+    isConnected: true,
+    contentDocument: { querySelectorAll: selector => selector === "img[src], input[type=image][src]" ? [first, duplicate, secure] : [] },
+  };
+  const work = { controller: new AbortController(), objectUrls: [] };
+  await ctx.loadHttpImages(iframe, work);
+  assert.deepEqual(calls, [{ url: "/image-proxy", body: { url: "http://images.example/sale.png" }, responseType: "blob" }]);
+  assert.equal(first.src, "blob:fixture-1");
+  assert.equal(duplicate.src, first.src);
+  assert.equal(secure.src, "https://images.example/secure.png");
+  work.controller.abort();
+  await ctx.loadHttpImages(iframe, work);
+  assert.equal(calls.length, 1);
+});
+
+test("HTTP image loading does not update a detached reader", async () => {
+  const { ctx } = imageHarness();
+  let finish;
+  ctx.api = () => new Promise(resolve => { finish = resolve; });
+  const image = {
+    src: "http://images.example/old.png",
+    getAttribute(name) { return this[name] ?? null; },
+    setAttribute(name, value) { this[name] = value; },
+  };
+  const iframe = {
+    isConnected: true,
+    contentDocument: { querySelectorAll: selector => selector === "img[src], input[type=image][src]" ? [image] : [] },
+  };
+  const work = { controller: new AbortController(), objectUrls: [] };
+  const pending = ctx.loadHttpImages(iframe, work);
+  iframe.isConnected = false;
+  work.controller.abort();
+  finish(new Blob(["old"], { type: "image/png" }));
+  await pending;
+  assert.equal(image.src, "http://images.example/old.png");
+  assert.deepEqual(work.objectUrls, []);
+});
 
 test("selection blocks old-message shortcuts and stale success/failure responses", async () => {
   const { ctx, state, nodes, requests, deleted } = harness();

@@ -3,3 +3,4 @@ zig-out/
 dist/
 accounts.json
 cache/
+.DS_Store

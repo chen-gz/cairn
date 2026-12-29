@@ -3,7 +3,7 @@ set -euo pipefail
 
 destination="$1"
 version=3530400
-# SQLite 3.53.4, checked against the official release SHA3-256.
+# SQLite 3.53.4, checked against the official release SHA-256.
 digest=1e71ddf93849c6a6ecf58b827c0692073d2dd7ee40196158068f7b29f422e87d
 temp_dir="$(mktemp -d)"
 trap 'rm -rf "$temp_dir"' EXIT

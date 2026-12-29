@@ -1,4 +1,18 @@
   function handleKeydown(e) {
+    if (!$("pimModal").hidden) {
+      if (e.key === "Escape" || e.code === "Escape") {
+        e.preventDefault();
+        closePimModal();
+      }
+      return;
+    }
+    if (!$("setupModal").hidden) {
+      if (e.key === "Escape" || e.code === "Escape") {
+        e.preventDefault();
+        closeSetupModal();
+      }
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
       const mk = shortcutKey(e).toLowerCase();
       if (mk === "k" || e.code === "KeyK") {

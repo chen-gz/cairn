@@ -122,7 +122,7 @@
     return tokenPromptPromise;
   }
 
-  async function api(path, opts = {}) {
+  async function api(path, opts = {}, responseType = "json") {
     const usedToken = state.token;
     const headers = Object.assign({}, opts.headers);
     if (usedToken) headers["Authorization"] = "Bearer " + usedToken;
@@ -130,14 +130,15 @@
     if (res.status === 401) {
       if (window.cairnDesktopToken) throw new Error("Desktop backend authorization failed");
       if (state.token && state.token !== usedToken) {
-        return api(path, opts);
+        return api(path, opts, responseType);
       }
       const ok = await promptForToken();
       if (ok) {
-        return api(path, opts);
+        return api(path, opts, responseType);
       }
       throw new Error("Unauthorized");
     }
+    if (res.ok && responseType === "blob") return res.blob();
     const text = await res.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch {
@@ -157,15 +158,18 @@
     "important": "Important",
     "sent mail": "Sent",
     "sent messages": "Sent",
+    "sent items": "Sent",
     "sent": "Sent",
     "drafts": "Drafts",
     "archive": "Archive",
     "all mail": "All Mail",
     "spam": "Spam",
     "junk": "Junk",
+    "junk email": "Junk",
     "trash": "Trash",
     "bin": "Trash",
     "deleted messages": "Trash",
+    "deleted items": "Trash",
     "deleted": "Trash",
   };
 
@@ -186,14 +190,15 @@
     const low = String(raw || "").toLowerCase();
     if (low === "gmail") return "Gmail";
     if (low === "icloud") return "iCloud";
+    if (low === "outlook") return "Outlook";
     return raw;
   }
 
-  function formatMailboxName(raw) {
+  function formatMailboxName(raw, role = null) {
     const s = String(raw || "");
     const stripped = s.startsWith("[Gmail]/") ? s.slice("[Gmail]/".length) : s;
     const mapped = MAILBOX_LABELS[stripped.toLowerCase()];
-    return mapped || stripped;
+    return mapped || MAILBOX_LABELS[role] || stripped;
   }
 
   function isHiddenMailbox(name, accountName) {
@@ -204,13 +209,23 @@
 
   function sortMailboxes(list) {
     return list.slice().sort((a, b) => {
-      const la = formatMailboxName(a.name);
-      const lb = formatMailboxName(b.name);
+      const la = formatMailboxName(a.name, a.role);
+      const lb = formatMailboxName(b.name, b.role);
       const ra = MAILBOX_ORDER[la] ?? 99;
       const rb = MAILBOX_ORDER[lb] ?? 99;
       if (ra !== rb) return ra - rb;
       return la.localeCompare(lb);
     });
+  }
+
+  function updateSyncButtonLabel() {
+    const btn = $("syncBtn");
+    if (!btn) return;
+    const syncAll = state.unifiedInbox || !state.account;
+    const scopeLabel = syncAll ? "all accounts" : formatAccountName(state.account);
+    btn.textContent = syncAll && state.accounts.length > 1 ? "Sync All" : "Sync";
+    btn.title = `Sync ${scopeLabel} (S)`;
+    btn.setAttribute("aria-label", `Sync ${scopeLabel}`);
   }
 
   function renderAccounts() {
@@ -235,6 +250,7 @@
       btn.onclick = () => selectAccount(acc.name);
       el.appendChild(btn);
     }
+    updateSyncButtonLabel();
   }
 
   function renderMailboxes() {
@@ -244,7 +260,7 @@
       const btn = document.createElement("button");
       btn.className = "nav-item" + (!state.unifiedInbox && mb.name === state.mailbox ? " active" : "");
       btn.title = mb.name;
-      btn.innerHTML = `<span class="nav-name">${esc(formatMailboxName(mb.name))}</span>` +
+      btn.innerHTML = `<span class="nav-name">${esc(formatMailboxName(mb.name, mb.role))}</span>` +
         `<span class="badge${mb.unread > 0 ? " unread" : ""}">${mb.unread > 0 ? mb.unread : mb.total}</span>`;
       btn.onclick = () => selectMailbox(mb.name);
       el.appendChild(btn);

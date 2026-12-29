@@ -339,6 +339,68 @@ test "Gmail read state stages the matching INBOX and All Mail copies by message 
     try std.testing.expect(mem.find(u8, pending_unread, "\"mirrored\":true") != null);
 }
 
+test "background pull selects the localized Outlook inbox without applying the shared queue" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx = try SeedFixture.init(io, arena);
+    defer fx.deinit();
+
+    const db_path = try std.fs.path.join(arena, &.{ fx.root_path, "pimdir.db" });
+    try neverest.sqlite.seedTestDatabase(arena, db_path,
+        \\ALTER TABLE collections ADD COLUMN role TEXT;
+        \\INSERT INTO collections (id, kind, account, name, role) VALUES
+        \\  ('outlook/msgraph-mail/收件箱', 'message/rfc822', 'outlook', '收件箱', 'inbox'),
+        \\  ('outlook/msgraph-calendar/Calendar', 'text/calendar', 'outlook', 'Calendar', 'default');
+        \\INSERT INTO items (id, collection, seq, deleted, marks, keywords, object, changed) VALUES
+        \\  (18, 'outlook/msgraph-mail/收件箱', 1, 0, 0, '', 4, 1);
+        \\INSERT INTO bindings (item, handle, base_present, base_marks, base_flags_known, base_keywords) VALUES
+        \\  (18, 'AAMk', 1, 0, 1, '');
+        \\INSERT INTO summary (item, uid, title, sender, sender_name, date, size, attachment) VALUES
+        \\  (18, '<outlook@test>', 'New Outlook message', 'sender@test', 'Sender', '2026-12-28T00:00:00Z', 128, 0);
+        \\INSERT INTO queue (id, collection, action, payload, error) VALUES
+        \\  (18, 'outlook/msgraph-mail/收件箱', 'set-flags', '{"seq":1,"flags":["\\Seen"]}', 'parked');
+    );
+    try fx.tmp.dir.writeFile(io, .{
+        .sub_path = "xdg/neverest/cairn.toml",
+        .data = try std.fmt.allocPrint(arena, "[accounts.outlook]\nstore.root = \"{s}\"\n", .{fx.root_path}),
+    });
+    try fx.tmp.dir.writeFile(io, .{
+        .sub_path = "xdg/himalaya/cairn.toml",
+        // A declaration may have been generated before the provider's
+        // localized collection names were discovered.
+        .data = "[accounts.outlook]\nmailbox.alias.inbox = \"outlook/msgraph-mail/Inbox\"\n",
+    });
+
+    var write_mutex: Io.Mutex = .init;
+    var running: std.atomic.Value(bool) = .init(true);
+    var store = fx.store(io, &write_mutex, fx.xdg_dir);
+    store.sync_running = &running;
+    const before = try store.queryJson(arena, "SELECT * FROM queue ORDER BY id");
+    try std.testing.expectError(neverest.StoreError.SyncInProgress, store.sync(arena, "outlook", .pull_only));
+    running.store(false, .release);
+    const result = try store.sync(arena, "outlook", .pull_only);
+    try std.testing.expect(mem.find(u8, result, "\"ok\":true") != null);
+    try std.testing.expect(!running.load(.acquire));
+    try std.testing.expectEqualStrings(before, try store.queryJson(arena, "SELECT * FROM queue ORDER BY id"));
+    const mailboxes = try store.listMailboxes(arena, "outlook");
+    try std.testing.expectEqualStrings("inbox", mailboxes.mailboxes[0].role.?);
+    const inboxes = try store.listEmails(arena, null, "INBOX", 50, 0, null, .inboxes);
+    for (inboxes.emails) |email| {
+        if (mem.eql(u8, email.account, "outlook")) {
+            try std.testing.expectEqualStrings("收件箱", email.mailbox);
+            try std.testing.expectEqualStrings("New Outlook message", email.subject);
+            break;
+        }
+    } else return error.OutlookInboxMessageMissing;
+
+    const log = try fx.tmp.dir.readFileAlloc(io, "cli.log", arena, .limited(64 * 1024));
+    try std.testing.expect(mem.find(u8, log, "NEVEREST --json -a outlook sync --pull-only --source msgraph-mail --include-collection 收件箱 --download-order newest") != null);
+    try std.testing.expect(mem.find(u8, log, "--queue-only") == null);
+    try std.testing.expect(mem.find(u8, log, "--intents-only") == null);
+}
+
 test "integration: Store + MIME + NeverestBackend + server.dispatch over SQLite pimdir.db" {
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
