@@ -60,7 +60,7 @@ pub const Context = struct {
             \\basicConstraints = critical,CA:FALSE
             \\keyUsage = critical,digitalSignature,keyEncipherment
             \\extendedKeyUsage = serverAuth
-            \\subjectAltName = DNS:localhost,DNS:graph.microsoft.com
+            \\subjectAltName = DNS:localhost,DNS:graph.microsoft.com,DNS:people.googleapis.com,DNS:www.googleapis.com,DNS:gmail.googleapis.com,DNS:contacts.icloud.com,DNS:p123-contacts.icloud.com,DNS:caldav.icloud.com,DNS:p123-caldav.icloud.com
             \\
         });
         try run(arena, io, dir, &.{ "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "2", "-subj", "/CN=Cairn Fixture CA", "-config", "fixture.cnf", "-extensions", "ca_ext", "-keyout", "ca.key", "-out", "ca.pem" });

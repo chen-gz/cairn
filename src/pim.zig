@@ -2,7 +2,6 @@
 //! The local SQLite connection is read-only; Neverest owns synchronization.
 const std = @import("std");
 const neverest = @import("neverest.zig");
-const cairn_config = @import("cairn_config.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -76,40 +75,14 @@ fn hasDatabase(store: neverest.Store, arena: Allocator) !bool {
 }
 
 fn configuredAccounts(store: neverest.Store, arena: Allocator) ![]const Account {
-    const files = try store.configFiles(arena, "neverest");
-    if (files.base == null and files.managed == null) return &.{};
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ store.neverest_bin, "--json", "--log-level", "off" });
-    try files.appendArgs(arena, &argv);
-    try argv.appendSlice(arena, &.{ "account", "list" });
-    const result = try std.process.run(arena, store.io, .{
-        .argv = argv.items,
-        .stdout_limit = .limited(1024 * 1024),
-        .stderr_limit = .limited(1024 * 1024),
-        .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
-    });
-    if (result.term != .exited or result.term.exited != 0) return error.SetupConfigInvalid;
-    const Parsed = struct { accounts: []const struct {
-        name: []const u8,
-        backends: []const []const u8 = &.{},
-    } };
-    const parsed = try std.json.parseFromSliceLeaky(Parsed, arena, result.stdout, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    const config = try store.himalayaConfig(arena, try store.configFiles(arena, "himalaya"));
     var found: std.ArrayList(Account) = .empty;
-    const loaded = try cairn_config.load(arena, store.io, store.home_dir, store.xdg_config_home);
-    const definitions = try cairn_config.merge(arena, loaded);
-    for (parsed.accounts) |row| {
-        var account: Account = .{ .name = row.name };
-        for (row.backends) |backend| {
-            if (std.mem.eql(u8, backend, "carddav") or std.mem.eql(u8, backend, "gpeople") or std.mem.eql(u8, backend, "msgraph")) account.contacts = true;
-            if (std.mem.eql(u8, backend, "caldav") or std.mem.eql(u8, backend, "gcal") or std.mem.eql(u8, backend, "msgraph")) account.calendar = true;
-        }
-        for (definitions) |definition| {
-            if (definition.provider == .outlook and std.mem.eql(u8, definition.name, row.name)) {
-                account.contacts = definition.sync_contacts;
-                account.calendar = definition.sync_calendar;
-                break;
-            }
-        }
+    for (try config.accountList(arena)) |row| {
+        const account: Account = .{
+            .name = row.name,
+            .contacts = try neverest.native.contactsEnabled(config, arena, row.name),
+            .calendar = try neverest.native.calendarEnabled(config, arena, row.name),
+        };
         if (account.contacts or account.calendar) try found.append(arena, account);
     }
     return found.items;
@@ -245,31 +218,32 @@ test "configured PIM-only accounts can initialize and sync through Neverest" {
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.setFilePermissions(io, ".", .fromMode(0o700), .{});
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     try tmp.dir.createDirPath(io, "neverest");
-    try tmp.dir.writeFile(io, .{ .sub_path = "neverest/config.toml", .data = try std.fmt.allocPrint(arena, "[accounts.dav]\nstore.root = \"{s}\"\n", .{root}) });
-    const script =
-        \\#!/bin/sh
-        \\case " $* " in
-        \\  *" account list "*) printf '%s' '{"accounts":[{"name":"dav","backends":["caldav","carddav"]},{"name":"mail","backends":["imap"]}]}' ;;
-        \\  *" -a dav sync --init "*) printf '%s' '{"accounts":[]}' ;;
-        \\  *) exit 1 ;;
-        \\esac
-    ;
-    const file = try tmp.dir.createFile(io, "neverest-fixture", .{ .permissions = .fromMode(0o700) });
-    try file.writeStreamingAll(io, script);
-    file.close(io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "neverest/config.toml", .data = try std.fmt.allocPrint(arena,
+        \\[accounts.dav]
+        \\store.root = "{s}"
+        \\carddav.server = "http://127.0.0.1:1"
+        \\carddav.auth.bearer.token.command = ["/usr/bin/false"]
+        \\caldav.server = "http://127.0.0.1:1"
+        \\caldav.auth.bearer.token.command = ["/usr/bin/false"]
+        \\[accounts.mail]
+        \\store.root = "{s}"
+        \\imap.server = "imap://127.0.0.1:1"
+    , .{ root, root }) });
     const store: neverest.Store = .{
         .io = io,
         .store_root = root,
         .home_dir = root,
         .xdg_config_home = root,
-        .neverest_bin = try std.fs.path.join(arena, &.{ root, "neverest-fixture" }),
     };
     const info = try overview(store, arena);
     try std.testing.expectEqual(@as(usize, 1), info.accounts.len);
     try std.testing.expect(info.accounts[0].calendar and info.accounts[0].contacts);
     try std.testing.expectError(error.AccountNotFound, sync(store, arena, "mail"));
-    const result = try std.json.parseFromSliceLeaky(struct { ok: bool }, arena, try sync(store, arena, "dav"), .{ .ignore_unknown_fields = true });
-    try std.testing.expect(result.ok);
+    const result = try std.json.parseFromSliceLeaky(struct { ok: bool, exit_code: u8 }, arena, try sync(store, arena, "dav"), .{ .ignore_unknown_fields = true });
+    try std.testing.expect(!result.ok);
+    try std.testing.expectEqual(@as(u8, 4), result.exit_code);
+    try std.testing.expect(try hasDatabase(store, arena));
 }

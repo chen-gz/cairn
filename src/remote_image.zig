@@ -35,7 +35,7 @@ pub const Proxy = struct {
     }
 
     fn ensureClient(self: *Proxy, need_tls: bool) !*http.Client {
-        self.init_mutex.lockUncancelable(self.io);
+        try self.init_mutex.lock(self.io);
         defer self.init_mutex.unlock(self.io);
         if (self.client == null) {
             self.client = .{ .allocator = self.gpa, .io = self.io };

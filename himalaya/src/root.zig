@@ -10,6 +10,7 @@ pub const store = @import("store.zig");
 pub const Client = store.Client;
 
 test {
+    _ = db;
     _ = mail;
     _ = mime;
     _ = rfc5322;

@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const io_util = @import("io_util.zig");
 
 const debounce_ms: i64 = 500;
 const max_debounce_ms: i64 = 2500;
@@ -12,13 +13,6 @@ pub const EventHub = struct {
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
     version: u64 = 1,
-    waiters: ?*Waiter = null,
-
-    pub const Waiter = struct {
-        wake_fd: std.posix.fd_t,
-        next: ?*Waiter = null,
-        prev: ?*Waiter = null,
-    };
 
     pub fn current(self: *EventHub, io: Io) u64 {
         self.mutex.lockUncancelable(io);
@@ -26,64 +20,30 @@ pub const EventHub = struct {
         return self.version;
     }
 
-    /// Registers an event-based waiter (non-blocking pipe write-end) and returns
-    /// the current version atomically so no subsequent `notify()` can be missed.
-    pub fn addWaiter(self: *EventHub, io: Io, waiter: *Waiter) u64 {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        waiter.prev = null;
-        waiter.next = self.waiters;
-        if (self.waiters) |head| head.prev = waiter;
-        self.waiters = waiter;
-        return self.version;
-    }
-
-    pub fn removeWaiter(self: *EventHub, io: Io, waiter: *Waiter) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (waiter.prev) |p| {
-            p.next = waiter.next;
-        } else if (self.waiters == waiter) {
-            self.waiters = waiter.next;
-        }
-        if (waiter.next) |n| {
-            n.prev = waiter.prev;
-        }
-        waiter.prev = null;
-        waiter.next = null;
-    }
-
     pub fn notify(self: *EventHub, io: Io) void {
         self.mutex.lockUncancelable(io);
         self.version += 1;
-        var it = self.waiters;
-        while (it) |w| : (it = w.next) {
-            signalWakeFd(w.wake_fd);
-        }
         self.mutex.unlock(io);
         self.cond.broadcast(io);
     }
 
-    /// Blocks until `version != last_seen` or `timeout_secs` elapses.
-    pub fn waitForChange(self: *EventHub, io: Io, last_seen: u64, timeout_secs: i64) u64 {
-        self.mutex.lockUncancelable(io);
+    /// Waits for a change or the deadline, and can be canceled by its owner.
+    pub fn waitForChange(self: *EventHub, io: Io, last_seen: u64, timeout_secs: i64) Io.Cancelable!u64 {
+        try self.mutex.lock(io);
         defer self.mutex.unlock(io);
-        if (self.version != last_seen) return self.version;
-        self.cond.waitTimeout(io, &self.mutex, .{
+        const timeout: Io.Timeout = .{
             .duration = .{ .raw = .fromSeconds(timeout_secs), .clock = .awake },
-        }) catch {};
+        };
+        const deadline = timeout.toDeadline(io);
+        while (self.version == last_seen) {
+            self.cond.waitTimeout(io, &self.mutex, deadline) catch |err| switch (err) {
+                error.Timeout => break,
+                error.Canceled => return error.Canceled,
+            };
+        }
         return self.version;
     }
 };
-
-fn signalWakeFd(fd: std.posix.fd_t) void {
-    const byte = [1]u8{1};
-    if (builtin.os.tag == .linux) {
-        _ = std.os.linux.write(fd, &byte, byte.len);
-    } else {
-        _ = std.c.write(fd, &byte, byte.len);
-    }
-}
 
 const FileSig = struct {
     exists: bool = false,
@@ -108,8 +68,11 @@ const DbSnapshot = struct {
     }
 };
 
-fn statSig(io: Io, path: []const u8) FileSig {
-    const st = Io.Dir.cwd().statFile(io, path, .{}) catch return .{};
+fn statSig(io: Io, path: []const u8) Io.Cancelable!FileSig {
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return .{},
+    };
     return .{
         .exists = true,
         .inode = @intCast(st.inode),
@@ -118,45 +81,62 @@ fn statSig(io: Io, path: []const u8) FileSig {
     };
 }
 
-fn takeSnapshot(io: Io, db_path: []const u8, wal_path: []const u8) DbSnapshot {
+fn takeSnapshot(io: Io, db_path: []const u8, wal_path: []const u8) Io.Cancelable!DbSnapshot {
     return .{
-        .db = statSig(io, db_path),
-        .wal = statSig(io, wal_path),
+        .db = try statSig(io, db_path),
+        .wal = try statSig(io, wal_path),
     };
 }
 
-/// Spawns a detached background thread watching `pimdir.db` and `pimdir.db-wal`
-/// using OS kernel file events (`kqueue` on macOS, `inotify` on Linux).
-pub fn startStoreWatcher(gpa: Allocator, io: Io, store_root: []const u8, hub: *EventHub) !void {
-    const root_copy = try gpa.dupe(u8, store_root);
-    errdefer gpa.free(root_copy);
-    const thread = try std.Thread.spawn(.{}, watcherMain, .{ gpa, io, root_copy, hub });
-    thread.detach();
+fn publishSnapshot(io: Io, db_path: []const u8, wal_path: []const u8, last: *DbSnapshot, hub: *EventHub) Io.Cancelable!void {
+    const next = try takeSnapshot(io, db_path, wal_path);
+    if (!next.eql(last.*)) {
+        last.* = next;
+        hub.notify(io);
+    }
 }
 
-fn watcherMain(gpa: Allocator, io: Io, store_root: []u8, hub: *EventHub) void {
-    defer gpa.free(store_root);
-
-    const db_path = std.fmt.allocPrint(gpa, "{s}/pimdir.db", .{store_root}) catch return;
+/// Runs in the server's owned Io.Group until canceled, using native file
+/// notifications when available. No detached thread outlives the server.
+pub fn watchStore(gpa: Allocator, io: Io, store_root: []const u8, hub: *EventHub) Io.Cancelable!void {
+    const db_path = std.fmt.allocPrint(gpa, "{s}/pimdir.db", .{store_root}) catch |err| {
+        std.log.err("unable to allocate store watcher path: {s}", .{@errorName(err)});
+        return;
+    };
     defer gpa.free(db_path);
-    const wal_path = std.fmt.allocPrint(gpa, "{s}/pimdir.db-wal", .{store_root}) catch return;
+    const wal_path = std.fmt.allocPrint(gpa, "{s}/pimdir.db-wal", .{store_root}) catch |err| {
+        std.log.err("unable to allocate WAL watcher path: {s}", .{@errorName(err)});
+        return;
+    };
     defer gpa.free(wal_path);
 
-    switch (builtin.os.tag) {
-        .macos => watchKqueue(io, store_root, db_path, wal_path, hub) catch |err| {
-            std.log.warn("kqueue watcher failed ({s}); falling back to stat watcher", .{@errorName(err)});
-            watchFallback(io, db_path, wal_path, hub);
-        },
-        .linux => watchInotify(io, store_root, db_path, wal_path, hub) catch |err| {
-            std.log.warn("inotify watcher failed ({s}); falling back to stat watcher", .{@errorName(err)});
-            watchFallback(io, db_path, wal_path, hub);
-        },
-        else => watchFallback(io, db_path, wal_path, hub),
+    var last_snap = try takeSnapshot(io, db_path, wal_path);
+    while (true) {
+        try Io.checkCancel(io);
+        const result = switch (builtin.os.tag) {
+            .macos => watchKqueue(io, store_root, db_path, wal_path, &last_snap, hub),
+            .linux => watchInotify(io, store_root, db_path, wal_path, &last_snap, hub),
+            else => error.NativeWatchUnavailable,
+        };
+        result catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.StoreDirectoryChanged => continue,
+            else => {
+                std.log.warn("native store watcher failed ({s}); falling back to local stat watcher", .{@errorName(err)});
+                // A first-launch store may not exist yet. Re-arm the native
+                // watcher as soon as the directory is initialized.
+                const retry_root = if (builtin.os.tag == .macos or builtin.os.tag == .linux)
+                    if (!(try statSig(io, store_root)).exists) store_root else null
+                else
+                    null;
+                try watchFallback(io, db_path, wal_path, &last_snap, hub, retry_root);
+            },
+        };
     }
 }
 
 fn openEvOnly(path_z: [:0]const u8) ?std.c.fd_t {
-    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .EVTONLY = true });
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .EVTONLY = true, .CLOEXEC = true });
     if (fd >= 0) return fd;
     return null;
 }
@@ -179,6 +159,65 @@ fn registerVnode(kq: std.c.fd_t, fd: std.c.fd_t, fflags: u32) bool {
     return rc >= 0;
 }
 
+fn openWatchedFile(kq: std.c.fd_t, path: [:0]const u8, flags: u32) ?std.c.fd_t {
+    const fd = openEvOnly(path) orelse return null;
+    if (registerVnode(kq, fd, flags)) return fd;
+    closeFd(fd);
+    return null;
+}
+
+// std.Io has no vnode or generic descriptor readiness operation. On macOS,
+// use a native user event to interrupt kevent while a managed Io task awaits it.
+fn kqueueWake(kq: std.c.fd_t, register: bool) !void {
+    const changes = [_]std.c.Kevent{.{
+        .ident = 1,
+        .filter = std.c.EVFILT.USER,
+        .flags = if (register) std.c.EV.ADD | std.c.EV.CLEAR else 0,
+        .fflags = if (register) 0 else std.c.NOTE.TRIGGER,
+        .data = 0,
+        .udata = 0,
+    }};
+    var empty = [_]std.c.Kevent{};
+    while (true) {
+        const rc = std.c.kevent(kq, &changes, changes.len, &empty, 0, null);
+        if (rc >= 0) return;
+        if (std.posix.errno(rc) != .INTR) return error.KeventWakeFailed;
+    }
+}
+
+fn nativeKqueueWait(kq: std.c.fd_t, events: []std.c.Kevent, timeout_ms: ?i64) error{KeventWaitFailed}!usize {
+    var empty = [_]std.c.Kevent{};
+    const timeout: std.c.timespec = if (timeout_ms) |ms| .{
+        .sec = @intCast(@divFloor(ms, 1000)),
+        .nsec = @intCast(@mod(ms, 1000) * std.time.ns_per_ms),
+    } else undefined;
+    while (true) {
+        const rc = std.c.kevent(kq, &empty, 0, events.ptr, @intCast(events.len), if (timeout_ms != null) &timeout else null);
+        if (rc >= 0) return @intCast(rc);
+        if (std.posix.errno(rc) != .INTR) return error.KeventWaitFailed;
+    }
+}
+
+fn waitKqueue(io: Io, kq: std.c.fd_t, events: []std.c.Kevent, timeout_ms: ?i64) !usize {
+    const Completion = union(enum) { events: error{KeventWaitFailed}!usize };
+    var result_buffer: [1]Completion = undefined;
+    var select = Io.Select(Completion).init(io, &result_buffer);
+    var waiting = false;
+    defer {
+        // Cancellation must wake the native syscall before joining the task.
+        // kqueue and its event buffer stay valid until the join completes.
+        if (waiting) kqueueWake(kq, false) catch |err| {
+            std.log.err("failed to wake kqueue for cancellation: {s}", .{@errorName(err)});
+        };
+        select.cancelDiscard();
+    }
+    try select.concurrent(.events, nativeKqueueWait, .{ kq, events, timeout_ms });
+    waiting = true;
+    const result = try select.await();
+    waiting = false;
+    return result.events;
+}
+
 fn toPathZ(buf: []u8, path: []const u8) ?[:0]const u8 {
     if (path.len >= buf.len) return null;
     @memcpy(buf[0..path.len], path);
@@ -186,7 +225,7 @@ fn toPathZ(buf: []u8, path: []const u8) ?[:0]const u8 {
     return buf[0..path.len :0];
 }
 
-fn watchKqueue(io: Io, store_root: []const u8, db_path: []const u8, wal_path: []const u8, hub: *EventHub) !void {
+fn watchKqueue(io: Io, store_root: []const u8, db_path: []const u8, wal_path: []const u8, last_snap: *DbSnapshot, hub: *EventHub) !void {
     if (builtin.os.tag != .macos) unreachable;
 
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -199,6 +238,8 @@ fn watchKqueue(io: Io, store_root: []const u8, db_path: []const u8, wal_path: []
     const kq = std.c.kqueue();
     if (kq < 0) return error.KqueueFailed;
     defer closeFd(kq);
+    if (std.c.fcntl(kq, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) < 0) return error.KqueueFailed;
+    try kqueueWake(kq, true);
 
     const dir_fd = openEvOnly(root_z) orelse return error.OpenDirFailed;
     defer closeFd(dir_fd);
@@ -208,40 +249,28 @@ fn watchKqueue(io: Io, store_root: []const u8, db_path: []const u8, wal_path: []
 
     if (!registerVnode(kq, dir_fd, dir_flags)) return error.KeventRegisterFailed;
 
-    var db_fd: ?std.c.fd_t = openEvOnly(db_z);
+    var db_fd = openWatchedFile(kq, db_z, file_flags);
     defer if (db_fd) |fd| closeFd(fd);
-    if (db_fd) |fd| _ = registerVnode(kq, fd, file_flags);
 
-    var wal_fd: ?std.c.fd_t = openEvOnly(wal_z);
+    var wal_fd = openWatchedFile(kq, wal_z, file_flags);
     defer if (wal_fd) |fd| closeFd(fd);
-    if (wal_fd) |fd| _ = registerVnode(kq, fd, file_flags);
 
-    var last_snap = takeSnapshot(io, db_path, wal_path);
+    try publishSnapshot(io, db_path, wal_path, last_snap, hub);
     std.log.info("store watcher active (kqueue on {s})", .{store_root});
 
     var events: [16]std.c.Kevent = undefined;
-    var empty_changes = [_]std.c.Kevent{};
 
     while (true) {
-        // Block in kernel with zero CPU / zero polling until a vnode event fires.
-        const n = std.c.kevent(kq, &empty_changes, 0, &events, events.len, null);
-        if (n < 0) {
-            io.sleep(.fromMilliseconds(250), .awake) catch {};
-            continue;
-        }
-
-        // Coalesce bursty SQLite writes with a trailing-edge debounce window
-        // (wait for `debounce_ms` of quiet, capped at `max_debounce_ms` total elapsed).
-        var debounce_ts: std.c.timespec = .{
-            .sec = 0,
-            .nsec = debounce_ms * std.time.ns_per_ms,
-        };
+        // The managed wait has no deadline until a vnode event fires.
+        const n = try waitKqueue(io, kq, &events, null);
         const burst_start = Io.Timestamp.now(io, .awake);
-        var count: usize = @intCast(n);
+        var count = n;
         while (true) {
             for (events[0..count]) |ev| {
+                if (ev.filter != std.c.EVFILT.VNODE) continue;
                 const ev_fd: std.c.fd_t = @intCast(ev.ident);
                 if ((ev.fflags & (std.c.NOTE.DELETE | std.c.NOTE.RENAME)) != 0) {
+                    if (ev_fd == dir_fd) return error.StoreDirectoryChanged;
                     if (db_fd != null and ev_fd == db_fd.?) {
                         closeFd(db_fd.?);
                         db_fd = null;
@@ -253,32 +282,18 @@ fn watchKqueue(io: Io, store_root: []const u8, db_path: []const u8, wal_path: []
             }
             // Re-attach watches immediately if pimdir.db or pimdir.db-wal were just created/recreated
             // so subsequent writes in the same burst are drained into one debounce cycle.
-            if (db_fd == null) {
-                if (openEvOnly(db_z)) |fd| {
-                    if (registerVnode(kq, fd, file_flags)) db_fd = fd else closeFd(fd);
-                }
-            }
-            if (wal_fd == null) {
-                if (openEvOnly(wal_z)) |fd| {
-                    if (registerVnode(kq, fd, file_flags)) wal_fd = fd else closeFd(fd);
-                }
-            }
-            const elapsed_ms = burst_start.untilNow(io, .awake).toMilliseconds();
-            if (elapsed_ms >= max_debounce_ms) break;
-            const more = std.c.kevent(kq, &empty_changes, 0, &events, events.len, &debounce_ts);
-            if (more <= 0) break;
-            count = @intCast(more);
+            if (db_fd == null) db_fd = openWatchedFile(kq, db_z, file_flags);
+            if (wal_fd == null) wal_fd = openWatchedFile(kq, wal_z, file_flags);
+            const remaining_ms = max_debounce_ms - burst_start.untilNow(io, .awake).toMilliseconds();
+            if (remaining_ms <= 0) break;
+            count = try waitKqueue(io, kq, &events, @min(debounce_ms, remaining_ms));
+            if (count == 0) break;
         }
-
-        const next_snap = takeSnapshot(io, db_path, wal_path);
-        if (!next_snap.eql(last_snap)) {
-            last_snap = next_snap;
-            hub.notify(io);
-        }
+        try publishSnapshot(io, db_path, wal_path, last_snap, hub);
     }
 }
 
-fn watchInotify(io: Io, store_root: []const u8, db_path: []const u8, wal_path: []const u8, hub: *EventHub) !void {
+fn watchInotify(io: Io, store_root: []const u8, db_path: []const u8, wal_path: []const u8, last_snap: *DbSnapshot, hub: *EventHub) !void {
     if (builtin.os.tag != .linux) unreachable;
     const linux = std.os.linux;
 
@@ -286,44 +301,43 @@ fn watchInotify(io: Io, store_root: []const u8, db_path: []const u8, wal_path: [
     const root_z = toPathZ(&root_buf, store_root) orelse return error.NameTooLong;
 
     const raw_fd = linux.inotify_init1(linux.IN.CLOEXEC);
-    if (@as(isize, @bitCast(raw_fd)) < 0) return error.InotifyFailed;
-    const fd: linux.fd_t = @intCast(raw_fd);
-    defer _ = linux.close(fd);
+    if (linux.errno(raw_fd) != .SUCCESS) return error.InotifyFailed;
+    const file: Io.File = .{ .handle = @intCast(raw_fd), .flags = .{ .nonblocking = false } };
+    defer file.close(io);
 
-    const mask: u32 = linux.IN.MODIFY | linux.IN.CLOSE_WRITE | linux.IN.CREATE | linux.IN.DELETE | linux.IN.MOVED_TO | linux.IN.MOVED_FROM;
-    const wd = linux.inotify_add_watch(fd, root_z.ptr, mask);
-    if (@as(isize, @bitCast(wd)) < 0) return error.InotifyWatchFailed;
+    const mask: u32 = linux.IN.MODIFY | linux.IN.CLOSE_WRITE | linux.IN.ATTRIB | linux.IN.CREATE | linux.IN.DELETE | linux.IN.MOVED_TO | linux.IN.MOVED_FROM | linux.IN.DELETE_SELF | linux.IN.MOVE_SELF;
+    const wd = linux.inotify_add_watch(file.handle, root_z.ptr, mask);
+    if (linux.errno(wd) != .SUCCESS) return error.InotifyWatchFailed;
 
-    var last_snap = takeSnapshot(io, db_path, wal_path);
+    try publishSnapshot(io, db_path, wal_path, last_snap, hub);
     std.log.info("store watcher active (inotify on {s})", .{store_root});
 
     var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
-    var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    const buffers = [_][]u8{&buf};
 
     while (true) {
-        const prc = linux.poll(&pfd, 1, -1);
-        if (@as(isize, @bitCast(prc)) <= 0) continue;
-
-        const n_raw = linux.read(fd, &buf, buf.len);
-        const n: isize = @bitCast(n_raw);
-        if (n <= 0) continue;
-
-        if (!inotifyHasDbEvent(buf[0..@intCast(n)])) continue;
+        const n = try file.readStreaming(io, &buffers);
+        switch (inotifyEventKind(buf[0..n])) {
+            .none => continue,
+            .changed => {},
+            .rearm => return error.StoreDirectoryChanged,
+        }
 
         // Debounce bursty WAL writes (capped at `max_debounce_ms` total elapsed).
         const burst_start = Io.Timestamp.now(io, .awake);
-        while (burst_start.untilNow(io, .awake).toMilliseconds() < max_debounce_ms) {
-            const drc = linux.poll(&pfd, 1, @intCast(debounce_ms));
-            if (@as(isize, @bitCast(drc)) <= 0) break;
-            const more = linux.read(fd, &buf, buf.len);
-            if (@as(isize, @bitCast(more)) <= 0) break;
+        while (true) {
+            const remaining_ms = max_debounce_ms - burst_start.untilNow(io, .awake).toMilliseconds();
+            if (remaining_ms <= 0) break;
+            const result = io_util.awaitOperation(io, .{ .file_read_streaming = .{ .file = file, .data = &buffers } }, .{
+                .duration = .{ .raw = .fromMilliseconds(@min(debounce_ms, remaining_ms)), .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout => break,
+                else => return err,
+            };
+            const more = try result.file_read_streaming;
+            if (inotifyEventKind(buf[0..more]) == .rearm) return error.StoreDirectoryChanged;
         }
-
-        const next_snap = takeSnapshot(io, db_path, wal_path);
-        if (!next_snap.eql(last_snap)) {
-            last_snap = next_snap;
-            hub.notify(io);
-        }
+        try publishSnapshot(io, db_path, wal_path, last_snap, hub);
     }
 }
 
@@ -347,40 +361,40 @@ fn inotifyEventBounds(offset: usize, bytes_len: usize, header_size: usize, ev_le
     };
 }
 
-fn inotifyHasDbEvent(bytes: []const u8) bool {
-    if (builtin.os.tag != .linux) return false;
+const InotifyEventKind = enum { none, changed, rearm };
+
+fn inotifyEventKind(bytes: []const u8) InotifyEventKind {
+    if (builtin.os.tag != .linux) return .none;
     const linux = std.os.linux;
     var offset: usize = 0;
+    var kind: InotifyEventKind = .none;
     while (offset + @sizeOf(linux.inotify_event) <= bytes.len) {
         if (!mem.isAligned(@intFromPtr(bytes[offset..].ptr), @alignOf(linux.inotify_event))) break;
         const ev: *const linux.inotify_event = @ptrCast(@alignCast(bytes[offset..].ptr));
         if (ev.len > bytes.len - offset - @sizeOf(linux.inotify_event)) break;
         const bounds = inotifyEventBounds(offset, bytes.len, @sizeOf(linux.inotify_event), ev.len) orelse break;
+        if ((ev.mask & (linux.IN.IGNORED | linux.IN.Q_OVERFLOW | linux.IN.DELETE_SELF | linux.IN.MOVE_SELF)) != 0) return .rearm;
         if (ev.len > 0) {
             const name_area = bytes[bounds.name_start..bounds.name_end];
             if (mem.findScalar(u8, name_area, 0) != null) {
                 if (ev.getName()) |name| {
                     if (mem.eql(u8, name, "pimdir.db") or mem.eql(u8, name, "pimdir.db-wal")) {
-                        return true;
+                        kind = .changed;
                     }
                 }
             }
         }
         offset = bounds.next_offset;
     }
-    return false;
+    return kind;
 }
 
-fn watchFallback(io: Io, db_path: []const u8, wal_path: []const u8, hub: *EventHub) void {
-    var last_snap = takeSnapshot(io, db_path, wal_path);
+fn watchFallback(io: Io, db_path: []const u8, wal_path: []const u8, last_snap: *DbSnapshot, hub: *EventHub, retry_root: ?[]const u8) Io.Cancelable!void {
     std.log.info("store watcher active (stat fallback)", .{});
     while (true) {
-        io.sleep(.fromMilliseconds(500), .awake) catch {};
-        const next_snap = takeSnapshot(io, db_path, wal_path);
-        if (!next_snap.eql(last_snap)) {
-            last_snap = next_snap;
-            hub.notify(io);
-        }
+        try io.sleep(.fromMilliseconds(500), .awake);
+        try publishSnapshot(io, db_path, wal_path, last_snap, hub);
+        if (retry_root) |root| if ((try statSig(io, root)).exists) return;
     }
 }
 
@@ -390,7 +404,7 @@ test "EventHub notifies waiting consumers with monotonic versions" {
     const v0 = hub.current(io);
     try std.testing.expectEqual(@as(u64, 1), v0);
     hub.notify(io);
-    try std.testing.expectEqual(@as(u64, 2), hub.waitForChange(io, v0, 1));
+    try std.testing.expectEqual(@as(u64, 2), try hub.waitForChange(io, v0, 1));
 }
 
 test "inotifyEventBounds rejects truncated or overflowing event lengths" {
@@ -408,7 +422,7 @@ test "inotifyEventBounds rejects truncated or overflowing event lengths" {
     try std.testing.expectEqual(@as(usize, 16), zero_len.next_offset);
 }
 
-test "inotifyHasDbEvent safely handles truncated and valid Linux events" {
+test "inotify events safely handle truncated records, database changes and watch invalidation" {
     if (builtin.os.tag != .linux) return;
     const linux = std.os.linux;
 
@@ -422,17 +436,67 @@ test "inotifyHasDbEvent safely handles truncated and valid Linux events" {
         .name = @splat(0),
     };
     const trunc_bytes = mem.asBytes(&truncated);
-    try std.testing.expect(!inotifyHasDbEvent(trunc_bytes));
+    try std.testing.expectEqual(.none, inotifyEventKind(trunc_bytes));
 
     var no_nul: EvBuf = .{
         .hdr = .{ .wd = 1, .mask = 0, .cookie = 0, .len = 16 },
         .name = "pimdir.db_______".*,
     };
-    try std.testing.expect(!inotifyHasDbEvent(mem.asBytes(&no_nul)));
+    try std.testing.expectEqual(.none, inotifyEventKind(mem.asBytes(&no_nul)));
 
     var valid_wal: EvBuf = .{
         .hdr = .{ .wd = 1, .mask = 0, .cookie = 0, .len = 16 },
         .name = "pimdir.db-wal\x00\x00\x00".*,
     };
-    try std.testing.expect(inotifyHasDbEvent(mem.asBytes(&valid_wal)));
+    try std.testing.expectEqual(.changed, inotifyEventKind(mem.asBytes(&valid_wal)));
+    valid_wal.hdr.mask = linux.IN.IGNORED;
+    try std.testing.expectEqual(.rearm, inotifyEventKind(mem.asBytes(&valid_wal)));
+}
+
+test "native store watcher observes WAL creation, database replacement and cancellation" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db = try std.fs.path.join(arena, &.{ root, "pimdir.db" });
+    const wal = try std.fs.path.join(arena, &.{ root, "pimdir.db-wal" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pimdir.db", .data = "original" });
+    var snapshot = try takeSnapshot(io, db, wal);
+    var hub: EventHub = .{};
+
+    const native = struct {
+        fn run(ctx: Io, store: []const u8, db_path: []const u8, wal_path: []const u8, snap: *DbSnapshot, events: *EventHub) anyerror!void {
+            return switch (builtin.os.tag) {
+                .macos => watchKqueue(ctx, store, db_path, wal_path, snap, events),
+                .linux => watchInotify(ctx, store, db_path, wal_path, snap, events),
+                else => unreachable,
+            };
+        }
+    };
+    var task = try Io.concurrent(io, native.run, .{ io, root, db, wal, &snapshot, &hub });
+    defer task.cancel(io) catch {};
+
+    var version = hub.current(io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pimdir.db-wal", .data = "wal" });
+    var next = try hub.waitForChange(io, version, 5);
+    try std.testing.expect(next > version);
+    version = next;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = "new database" });
+    try tmp.dir.rename("replacement", tmp.dir, "pimdir.db", io);
+    next = try hub.waitForChange(io, version, 5);
+    try std.testing.expect(next > version);
+    version = next;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "pimdir.db", .data = "updated database content" });
+    next = try hub.waitForChange(io, version, 5);
+    try std.testing.expect(next > version);
+
+    const start = Io.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.Canceled, task.cancel(io));
+    try std.testing.expect(start.untilNow(io, .awake).toMilliseconds() < 1000);
 }

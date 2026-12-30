@@ -41,12 +41,16 @@ pub const Record = struct {
     expires_at: i64,
     scope: []const u8,
     outlook_folders: ?config.OutlookFolders = null,
+    outlook_imap_access_token: ?[]const u8 = null,
+    outlook_imap_expires_at: i64 = 0,
 };
 
 const google_authorize = "https://accounts.google.com/o/oauth2/v2/auth";
 const google_token = "https://oauth2.googleapis.com/token";
 const microsoft_authorize = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
 const microsoft_token = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+pub const outlook_imap_scope = "https://outlook.office.com/IMAP.AccessAsUser.All";
+const Audience = enum { mail, outlook_imap };
 
 pub fn supported(provider: Provider) bool {
     return provider == .gmail or provider == .outlook;
@@ -60,13 +64,21 @@ fn tokenEndpoint(provider: Provider) ![]const u8 {
     };
 }
 
-pub fn scopes(arena: Allocator, provider: Provider, contacts: bool, calendar: bool) ![]const u8 {
+fn mailScopes(arena: Allocator, provider: Provider, contacts: bool, calendar: bool) ![]const u8 {
     const base: []const u8, const contact_scope: []const u8, const calendar_scope: []const u8 = switch (provider) {
         .gmail => .{ "openid email https://mail.google.com/", " https://www.googleapis.com/auth/contacts", " https://www.googleapis.com/auth/calendar" },
         .outlook => .{ "openid email offline_access User.Read Mail.ReadWrite Mail.Send", " Contacts.ReadWrite", " Calendars.ReadWrite" },
         .icloud => return error.OAuthUnsupported,
     };
     return std.mem.concat(arena, u8, &.{ base, if (contacts) contact_scope else "", if (calendar) calendar_scope else "" });
+}
+
+pub fn scopes(arena: Allocator, provider: Provider, contacts: bool, calendar: bool) ![]const u8 {
+    const mail_scopes = try mailScopes(arena, provider, contacts, calendar);
+    if (provider != .outlook) return mail_scopes;
+    // The Microsoft authorization endpoint can consent to both resources.
+    // Token requests below always select a single resource audience.
+    return std.mem.concat(arena, u8, &.{ mail_scopes, " ", outlook_imap_scope });
 }
 
 const Param = struct { []const u8, []const u8 };
@@ -207,7 +219,7 @@ fn parseToken(arena: Allocator, json: []const u8) !Token {
 
 const Transport = *const fn (Allocator, Io, []const u8, ?[]const u8, ?[]const u8) anyerror![]const u8;
 
-fn exchange(arena: Allocator, io: Io, provider: Provider, client: Client, code: []const u8, verifier: []const u8, transport: Transport) !Token {
+fn exchange(arena: Allocator, io: Io, provider: Provider, client: Client, code: []const u8, verifier: []const u8, scope: []const u8, transport: Transport) !Token {
     var params: std.ArrayList(Param) = .empty;
     try params.appendSlice(arena, &.{
         .{ "grant_type", "authorization_code" },
@@ -217,6 +229,7 @@ fn exchange(arena: Allocator, io: Io, provider: Provider, client: Client, code: 
         .{ "redirect_uri", client.redirect_uri },
     });
     if (client.client_secret) |s| try params.append(arena, .{ "client_secret", s });
+    if (provider == .outlook) try params.append(arena, .{ "scope", scope });
     return parseToken(arena, try transport(arena, io, try tokenEndpoint(provider), try form(arena, params.items), null));
 }
 
@@ -371,7 +384,8 @@ fn discoverOutlookFolders(arena: Allocator, io: Io, token: []const u8) !config.O
 
 pub fn authorize(arena: Allocator, io: Io, root: []const u8, req: Request, client: Client, scope: []const u8, code: []const u8, verifier: []const u8) !?config.OutlookFolders {
     if (!validSecret(code) or code.len > 8192) return error.OAuthInvalidResponse;
-    const token = try exchange(arena, io, req.provider, client, code, verifier, requestJson);
+    const mail_scope = if (req.provider == .outlook) try mailScopes(arena, req.provider, req.sync_contacts, req.sync_calendar) else scope;
+    const token = try exchange(arena, io, req.provider, client, code, verifier, mail_scope, requestJson);
     try verifyIdentity(arena, io, req.provider, req.email, token.access_token);
     const folders: ?config.OutlookFolders = if (req.provider == .outlook) try discoverOutlookFolders(arena, io, token.access_token) else null;
     const loc = try location(arena, io, root, req.provider, req.email);
@@ -389,7 +403,7 @@ pub fn authorize(arena: Allocator, io: Io, root: []const u8, req: Request, clien
         .refresh_token = refresh,
         .access_token = token.access_token,
         .expires_at = Io.Clock.real.now(io).toSeconds() + token.expires_in,
-        .scope = token.scope orelse scope,
+        .scope = token.scope orelse mail_scope,
         .outlook_folders = folders,
     });
     return folders;
@@ -413,20 +427,40 @@ pub fn storedClient(arena: Allocator, io: Io, root: []const u8, provider: Provid
 }
 
 pub fn accessToken(arena: Allocator, io: Io, root: []const u8, provider: Provider, email: []const u8) ![]const u8 {
+    return accessTokenFor(arena, io, root, provider, email, .mail);
+}
+
+pub fn outlookImapAccessToken(arena: Allocator, io: Io, root: []const u8, email: []const u8) ![]const u8 {
+    return accessTokenFor(arena, io, root, .outlook, email, .outlook_imap);
+}
+
+fn accessTokenFor(arena: Allocator, io: Io, root: []const u8, provider: Provider, email: []const u8, audience: Audience) ![]const u8 {
     const loc = try location(arena, io, root, provider, email);
     const lock = try lockLocation(io, loc);
     defer lock.close(io);
     const record = try readRecord(arena, io, loc);
     if (record.provider != provider or !validSecret(record.refresh_token)) return error.OAuthAuthorizationRequired;
     const now = Io.Clock.real.now(io).toSeconds();
-    if (record.expires_at > now + 90 and validSecret(record.access_token)) return record.access_token;
-    const refreshed = try refreshRecord(arena, io, record, now, requestJson);
+    if (cachedAccessToken(record, audience, now)) |token| return token;
+    const refreshed = try refreshRecord(arena, io, record, now, audience, requestJson);
     try writeRecord(arena, io, loc, refreshed);
-    return refreshed.access_token;
+    return if (audience == .outlook_imap) refreshed.outlook_imap_access_token.? else refreshed.access_token;
 }
 
-fn refreshRecord(arena: Allocator, io: Io, previous: Record, now: i64, transport: Transport) !Record {
+fn cachedAccessToken(record: Record, audience: Audience, now: i64) ?[]const u8 {
+    const token, const expires = switch (audience) {
+        .mail => .{ @as(?[]const u8, record.access_token), record.expires_at },
+        .outlook_imap => .{ record.outlook_imap_access_token, record.outlook_imap_expires_at },
+    };
+    if (expires > now + 90) if (token) |value| {
+        if (validSecret(value)) return value;
+    };
+    return null;
+}
+
+fn refreshRecord(arena: Allocator, io: Io, previous: Record, now: i64, audience: Audience, transport: Transport) !Record {
     var record = previous;
+    if (audience == .outlook_imap and record.provider != .outlook) return error.OAuthUnsupported;
     var params: std.ArrayList(Param) = .empty;
     try params.appendSlice(arena, &.{
         .{ "grant_type", "refresh_token" },
@@ -434,18 +468,37 @@ fn refreshRecord(arena: Allocator, io: Io, previous: Record, now: i64, transport
         .{ "refresh_token", record.refresh_token },
     });
     if (record.client_secret) |secret| try params.append(arena, .{ "client_secret", secret });
-    if (record.provider == .outlook) try params.append(arena, .{ "scope", record.scope });
+    if (record.provider == .outlook) try params.append(arena, .{ "scope", if (audience == .outlook_imap) outlook_imap_scope else record.scope });
     const token = try parseToken(arena, try transport(arena, io, try tokenEndpoint(record.provider), try form(arena, params.items), null));
-    record.access_token = token.access_token;
     record.refresh_token = token.refresh_token orelse record.refresh_token;
-    record.expires_at = now + token.expires_in;
-    record.scope = token.scope orelse record.scope;
+    switch (audience) {
+        .mail => {
+            record.access_token = token.access_token;
+            record.expires_at = now + token.expires_in;
+            record.scope = token.scope orelse record.scope;
+        },
+        .outlook_imap => {
+            if (token.scope) |scope| {
+                var words = std.mem.tokenizeScalar(u8, scope, ' ');
+                while (words.next()) |word| {
+                    if (std.mem.eql(u8, word, "IMAP.AccessAsUser.All") or std.mem.endsWith(u8, word, "/IMAP.AccessAsUser.All")) break;
+                } else return error.OAuthInvalidResponse;
+            }
+            record.outlook_imap_access_token = token.access_token;
+            record.outlook_imap_expires_at = now + token.expires_in;
+        },
+    }
     return record;
 }
 
 pub fn command(arena: Allocator, io: Io, provider: Provider, email: []const u8) ![]const u8 {
     const executable = try std.process.executablePathAlloc(io, arena);
     return std.fmt.allocPrint(arena, "{s} --oauth-token {s} {s}", .{ try credentials.shellQuote(arena, executable), @tagName(provider), try credentials.shellQuote(arena, email) });
+}
+
+pub fn outlookImapCommand(arena: Allocator, io: Io, email: []const u8) ![]const u8 {
+    const executable = try std.process.executablePathAlloc(io, arena);
+    return std.fmt.allocPrint(arena, "{s} --oauth-token outlook-imap {s}", .{ try credentials.shellQuote(arena, executable), try credentials.shellQuote(arena, email) });
 }
 
 pub const Session = struct {
@@ -581,6 +634,8 @@ test "PKCE challenge matches RFC example and scopes separate providers" {
     try std.testing.expect(std.mem.find(u8, microsoft, "Mail.ReadWrite Mail.Send") != null);
     try std.testing.expect(std.mem.find(u8, microsoft, "Contacts.ReadWrite") != null);
     try std.testing.expect(std.mem.find(u8, microsoft, "Calendars.ReadWrite") == null);
+    try std.testing.expect(std.mem.find(u8, microsoft, outlook_imap_scope) != null);
+    try std.testing.expect(std.mem.find(u8, try mailScopes(arena, .outlook, true, false), outlook_imap_scope) == null);
     const url = try authorizationUrl(arena, .gmail, .{ .client_id = "client id", .redirect_uri = "http://127.0.0.1:3579/oauth/callback" }, "me@example.com", google, "state", "verifier");
     try std.testing.expect(std.mem.find(u8, url, "client_id=client%20id") != null);
     try std.testing.expect(std.mem.find(u8, url, "access_type=offline") != null);
@@ -621,17 +676,28 @@ test "OAuth exchange and refresh send encoded form fields and persist rotated cr
                 try std.testing.expect(std.mem.find(u8, body, "code=code%2Fvalue") != null);
                 try std.testing.expect(std.mem.find(u8, body, "code_verifier=fixture-verifier") != null);
                 try std.testing.expect(std.mem.find(u8, body, "redirect_uri=http%3A%2F%2F127.0.0.1%3A3579%2Foauth%2Fcallback") != null);
+                try std.testing.expect(std.mem.find(u8, body, "scope=Mail.ReadWrite") != null);
+                try std.testing.expect(std.mem.find(u8, body, "IMAP.AccessAsUser.All") == null);
             } else {
                 try std.testing.expect(std.mem.find(u8, body, "grant_type=refresh_token") != null);
-                try std.testing.expect(std.mem.find(u8, body, "refresh_token=old%2Btoken") != null);
                 try std.testing.expect(std.mem.find(u8, body, "client_secret=test%26secret") != null);
+                if (std.mem.find(u8, body, "scope=https%3A%2F%2Foutlook.office.com%2FIMAP.AccessAsUser.All") != null) {
+                    try std.testing.expect(std.mem.find(u8, body, "refresh_token=old%2Btoken") != null);
+                    try std.testing.expect(std.mem.find(u8, body, "Mail.ReadWrite") == null);
+                    return "{\"access_token\":\"fresh-imap\",\"refresh_token\":\"rotated-imap-refresh\",\"expires_in\":3600,\"token_type\":\"Bearer\",\"scope\":\"IMAP.AccessAsUser.All\"}";
+                }
+                try std.testing.expect(std.mem.find(u8, body, "scope=Mail.ReadWrite") != null);
+                if (std.mem.find(u8, body, "refresh_token=rotated-imap-refresh") != null) {
+                    return "{\"access_token\":\"graph-after-imap\",\"refresh_token\":\"rotated-again\",\"expires_in\":3600,\"token_type\":\"Bearer\"}";
+                }
+                try std.testing.expect(std.mem.find(u8, body, "refresh_token=old%2Btoken") != null);
             }
             return "{\"access_token\":\"fresh-access\",\"refresh_token\":\"rotated-refresh\",\"expires_in\":3600,\"token_type\":\"Bearer\"}";
         }
     };
-    const token = try exchange(arena, std.testing.io, .outlook, .{ .client_id = "client", .redirect_uri = "http://127.0.0.1:3579/oauth/callback" }, "code/value", "fixture-verifier", Mock.request);
+    const token = try exchange(arena, std.testing.io, .outlook, .{ .client_id = "client", .redirect_uri = "http://127.0.0.1:3579/oauth/callback" }, "code/value", "fixture-verifier", "Mail.ReadWrite", Mock.request);
     try std.testing.expectEqualStrings("fresh-access", token.access_token);
-    const updated = try refreshRecord(arena, std.testing.io, .{
+    const original: Record = .{
         .provider = .outlook,
         .client_id = "client",
         .client_secret = "test&secret",
@@ -639,10 +705,28 @@ test "OAuth exchange and refresh send encoded form fields and persist rotated cr
         .access_token = "expired",
         .expires_at = 0,
         .scope = "Mail.ReadWrite",
-    }, 100, Mock.request);
+    };
+    const updated = try refreshRecord(arena, std.testing.io, original, 100, .mail, Mock.request);
     try std.testing.expectEqualStrings("rotated-refresh", updated.refresh_token);
     try std.testing.expectEqualStrings("fresh-access", updated.access_token);
     try std.testing.expectEqual(@as(i64, 3700), updated.expires_at);
+    try std.testing.expect(cachedAccessToken(updated, .outlook_imap, 100) == null);
+    const imap = try refreshRecord(arena, std.testing.io, original, 100, .outlook_imap, Mock.request);
+    try std.testing.expectEqualStrings("rotated-imap-refresh", imap.refresh_token);
+    try std.testing.expectEqualStrings("fresh-imap", cachedAccessToken(imap, .outlook_imap, 100).?);
+    try std.testing.expectEqualStrings(original.access_token, imap.access_token);
+    try std.testing.expectEqualStrings(original.scope, imap.scope);
+    try std.testing.expect(cachedAccessToken(imap, .mail, 100) == null);
+    const both = try refreshRecord(arena, std.testing.io, imap, 150, .mail, Mock.request);
+    try std.testing.expectEqualStrings("rotated-again", both.refresh_token);
+    try std.testing.expectEqualStrings("graph-after-imap", cachedAccessToken(both, .mail, 150).?);
+    try std.testing.expectEqualStrings("fresh-imap", cachedAccessToken(both, .outlook_imap, 150).?);
+
+    const legacy = try std.json.parseFromSliceLeaky(Record, arena,
+        \\{"provider":"outlook","client_id":"client","refresh_token":"old-refresh","access_token":"old-graph","expires_at":1000,"scope":"Mail.ReadWrite"}
+    , .{});
+    try std.testing.expectEqualStrings("old-graph", cachedAccessToken(legacy, .mail, 100).?);
+    try std.testing.expect(cachedAccessToken(legacy, .outlook_imap, 100) == null);
 }
 
 test "platform-backed OAuth envelope handles long credentials and detects tampering" {

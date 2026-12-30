@@ -22,9 +22,6 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
       - name: Zig unit and isolated end-to-end tests
         run: zig build test test-e2e -Doptimize=ReleaseSafe --summary all
       - name: Frontend tests
@@ -42,7 +39,6 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - uses: dtolnay/rust-toolchain@stable
       - name: Zig unit, isolated end-to-end and native WebView tests
         run: zig build test test-e2e -Doptimize=ReleaseSafe --summary all
       - name: macOS native logic tests

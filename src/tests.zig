@@ -31,8 +31,6 @@ const SeedFixture = struct {
     root_path: []u8,
     home_dir: []u8,
     xdg_dir: []u8,
-    mock_neverest: []u8,
-    cli_log: []u8,
 
     const hash_mime_edge = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa23";
     const hash_icloud_in = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb24";
@@ -51,7 +49,6 @@ const SeedFixture = struct {
         try tmp.dir.createDirPath(io, "home/.config/himalaya");
         try tmp.dir.createDirPath(io, "xdg/himalaya");
         try tmp.dir.createDirPath(io, "xdg/neverest");
-        try tmp.dir.createDirPath(io, "bin");
 
         // Blob 1: exercises empty multipart part, invalid UTF-8 with "=?", ISO-8859-1*en,
         // escaped quotes/backslashes in filename, and attached message/rfc822 alongside text body.
@@ -151,21 +148,6 @@ const SeedFixture = struct {
         });
         try tmp.dir.writeFile(io, .{ .sub_path = "xdg/neverest/config.toml", .data = try std.fmt.allocPrint(arena, "[accounts.gmail]\nstore.root = \"{s}\"\n[accounts.icloud]\nstore.root = \"{s}\"\n", .{ root_path, root_path }) });
 
-        // Mock only the remote-sync CLI. The native library stages real queue rows.
-        const cli_log = try std.fmt.allocPrint(arena, "{s}/cli.log", .{root_path});
-        const mock_neverest = try std.fmt.allocPrint(arena, "{s}/bin/neverest", .{root_path});
-
-        const neverest_sh = try std.fmt.allocPrint(
-            arena,
-            \\#!/bin/sh
-            \\printf 'NEVEREST %s\n' "$*" >> "{s}"
-            \\printf '{{"synced":true}}'
-            \\
-        ,
-            .{cli_log},
-        );
-        try writeExecutable(tmp.dir, io, "bin/neverest", neverest_sh);
-
         // Seed pimdir.db:
         // - gmail has non-/imap/ collection IDs ("gmail:in", "gmail:all", "gmail:drafts")
         // - icloud has standard /imap/ collection IDs ("icloud/imap/INBOX", "icloud/imap/Archive")
@@ -254,8 +236,6 @@ const SeedFixture = struct {
             .root_path = root_path,
             .home_dir = try std.fmt.allocPrint(arena, "{s}/home", .{root_path}),
             .xdg_dir = try std.fmt.allocPrint(arena, "{s}/xdg", .{root_path}),
-            .mock_neverest = mock_neverest,
-            .cli_log = cli_log,
         };
     }
 
@@ -270,7 +250,6 @@ const SeedFixture = struct {
             .default_account = "gmail",
             .xdg_config_home = xdg,
             .home_dir = self.home_dir,
-            .neverest_bin = self.mock_neverest,
             .write_mutex = write_mutex,
         };
     }
@@ -281,13 +260,6 @@ fn queuedBody(arena: Allocator, store: neverest.Store, row: u64) ![]const u8 {
     const rows = try std.json.parseFromSliceLeaky([]struct { hash: []const u8 }, arena, try store.queryJson(arena, sql), .{});
     if (rows.len != 1) return error.MissingQueueObject;
     return Io.Dir.cwd().readFileAlloc(store.io, try store.objectPath(arena, rows[0].hash), arena, .limited(64 * 1024));
-}
-
-fn writeExecutable(dir: Io.Dir, io: Io, sub_path: []const u8, data: []const u8) !void {
-    const f = try dir.createFile(io, sub_path, .{ .permissions = .executable_file });
-    defer f.close(io);
-    try f.writeStreamingAll(io, data);
-    try f.setPermissions(io, .executable_file);
 }
 
 test "Gmail read state stages the matching INBOX and All Mail copies by message identity" {
@@ -329,7 +301,7 @@ test "Gmail read state stages the matching INBOX and All Mail copies by message 
     try std.testing.expect(mem.find(u8, pending_unread, "\"mirrored\":true") != null);
 }
 
-test "background pull selects the localized Outlook inbox without applying the shared queue" {
+test "failed background pull preserves the localized Outlook inbox and shared queue" {
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -353,7 +325,7 @@ test "background pull selects the localized Outlook inbox without applying the s
     );
     try fx.tmp.dir.writeFile(io, .{
         .sub_path = "xdg/neverest/cairn.toml",
-        .data = try std.fmt.allocPrint(arena, "[accounts.outlook]\nstore.root = \"{s}\"\n", .{fx.root_path}),
+        .data = try std.fmt.allocPrint(arena, "[accounts.outlook]\nstore.root = \"{s}\"\nmsgraph.mail = true\nmsgraph.auth.token.command = \"/usr/bin/false\"\n", .{fx.root_path}),
     });
     try fx.tmp.dir.writeFile(io, .{
         .sub_path = "xdg/himalaya/cairn.toml",
@@ -363,15 +335,16 @@ test "background pull selects the localized Outlook inbox without applying the s
     });
 
     var write_mutex: Io.Mutex = .init;
-    var running: std.atomic.Value(bool) = .init(true);
+    var running: neverest.SyncGate = .{};
+    try running.acquire();
     var store = fx.store(io, &write_mutex, fx.xdg_dir);
-    store.sync_running = &running;
+    store.sync_gate = &running;
     const before = try store.queryJson(arena, "SELECT * FROM queue ORDER BY id");
     try std.testing.expectError(neverest.StoreError.SyncInProgress, store.sync(arena, "outlook", .pull_only));
-    running.store(false, .release);
+    running.release(io);
     const result = try store.sync(arena, "outlook", .pull_only);
-    try std.testing.expect(mem.find(u8, result, "\"ok\":true") != null);
-    try std.testing.expect(!running.load(.acquire));
+    try std.testing.expect(mem.find(u8, result, "\"exit_code\":4") != null);
+    try std.testing.expect(!running.isRunning());
     try std.testing.expectEqualStrings(before, try store.queryJson(arena, "SELECT * FROM queue ORDER BY id"));
     const mailboxes = try store.listMailboxes(arena, "outlook");
     try std.testing.expectEqualStrings("inbox", mailboxes.mailboxes[0].role.?);
@@ -383,11 +356,6 @@ test "background pull selects the localized Outlook inbox without applying the s
             break;
         }
     } else return error.OutlookInboxMessageMissing;
-
-    const log = try fx.tmp.dir.readFileAlloc(io, "cli.log", arena, .limited(64 * 1024));
-    try std.testing.expect(mem.find(u8, log, "NEVEREST --json -a outlook sync --pull-only --source msgraph-mail --include-collection 收件箱 --download-order newest") != null);
-    try std.testing.expect(mem.find(u8, log, "--queue-only") == null);
-    try std.testing.expect(mem.find(u8, log, "--intents-only") == null);
 }
 
 test "integration: Store + MIME + NeverestBackend + server.dispatch over SQLite pimdir.db" {
@@ -530,41 +498,32 @@ test "integration: Store + MIME + NeverestBackend + server.dispatch over SQLite 
     const draft_eml = try queuedBody(arena, nv_store, draft_row.row);
     try std.testing.expect(mem.find(u8, draft_eml, "To:") == null);
 
-    // Native flags, move, delete and cancel; remote sync remains mocked.
+    // Native flags, move, delete and cancel. This deliberately minimal
+    // reader fixture verifies staging. The isolated E2E uses the full schema.
     try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .POST, "/accounts/gmail/emails/10/flags", "{\"mailbox\":\"INBOX\",\"add\":[\"\\\\Seen\"]}", auth, "tok", backend)).status);
     try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .POST, "/accounts/gmail/emails/10/move", "{\"from\":\"INBOX\",\"to\":\"[Gmail]/All Mail\"}", auth, "tok", backend)).status);
     try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .DELETE, "/accounts/gmail/emails/40?mailbox=INBOX", "", auth, "tok", backend)).status);
     try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .DELETE, "/accounts/gmail/queue/1", "", auth, "tok", backend)).status);
-    try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .POST, "/accounts/gmail/sync?queue_only=1", "", auth, "tok", backend)).status);
+    const staged = try nv_store.queryJson(arena, "SELECT collection,action,target_collection FROM queue WHERE id>7 ORDER BY id");
+    try std.testing.expect(mem.find(u8, staged, "\"collection\":\"gmail:drafts\",\"action\":\"add\"") != null);
+    try std.testing.expect(mem.find(u8, staged, "\"action\":\"move\",\"target_collection\":\"gmail:all\"") != null);
+    try std.testing.expect(mem.find(u8, staged, "\"action\":\"move\",\"target_collection\":\"gmail:trash\"") != null);
 
-    var already_running: std.atomic.Value(bool) = .init(true);
-    nv.store.sync_running = &already_running;
+    var already_running: neverest.SyncGate = .{};
+    try already_running.acquire();
+    nv.store.sync_gate = &already_running;
     const duplicate_sync = try server.dispatch(arena, .POST, "/accounts/gmail/sync", "", auth, "tok", backend);
     try std.testing.expectEqual(http.Status.conflict, duplicate_sync.status);
-    try std.testing.expect(already_running.load(.acquire));
-    already_running.store(false, .release);
+    try std.testing.expect(already_running.isRunning());
+    already_running.release(io);
     const intent_result = try server.dispatch(arena, .POST, "/accounts/gmail/sync?intents_only=1", "", auth, "tok", backend);
     try std.testing.expectEqual(http.Status.ok, intent_result.status);
-    const parsed_sync = try std.json.parseFromSliceLeaky(std.json.Value, arena, intent_result.body, .{});
-    try std.testing.expect(parsed_sync.object.get("ok").?.bool);
-    try std.testing.expect(!already_running.load(.acquire));
+    try std.testing.expect(!already_running.isRunning());
     const auto_merge = try server.dispatch(arena, .POST, "/accounts/gmail/sync", "", auth, "tok", backend);
     try std.testing.expectEqual(http.Status.ok, auto_merge.status);
     try fx.tmp.dir.writeFile(io, .{ .sub_path = "xdg/neverest/config.toml", .data = "[accounts.gmail]\nstore.root = \"/nonexistent/mismatched\"\n" });
     const wrong_store = try server.dispatch(arena, .POST, "/accounts/gmail/sync", "", auth, "tok", backend);
     try std.testing.expectEqual(http.Status.conflict, wrong_store.status);
-    const cli_log = try fx.tmp.dir.readFileAlloc(io, "cli.log", arena, .limited(64 * 1024));
-    try std.testing.expect(mem.find(u8, cli_log, "NEVEREST --json -a gmail sync --queue-only") != null);
-    try std.testing.expect(mem.find(u8, cli_log, "sync --intents-only") != null);
-    try std.testing.expect(mem.find(u8, cli_log, "NEVEREST --json -a gmail sync -c ") != null);
-    try std.testing.expect(mem.find(u8, cli_log, "conflict resolve") == null);
-    try std.testing.expect(mem.find(u8, cli_log, "--prefer-local") == null);
-    try std.testing.expect(mem.find(u8, cli_log, "--prefer-remote") == null);
-    const staged = try nv_store.queryJson(arena, "SELECT collection,action,target_collection FROM queue WHERE id>7 ORDER BY id");
-    try std.testing.expect(mem.find(u8, staged, "\"collection\":\"gmail:drafts\",\"action\":\"add\"") != null);
-    try std.testing.expect(mem.find(u8, staged, "\"action\":\"move\",\"target_collection\":\"gmail:all\"") != null);
-    try std.testing.expect(mem.find(u8, staged, "\"action\":\"move\",\"target_collection\":\"gmail:trash\"") != null);
-    try std.testing.expect(mem.find(u8, cli_log, "HIMALAYA") == null);
 
     // Missing config (both xdg_config_home and home_dir empty) -> SendConfigMissing -> HTTP 422
     var no_cfg_nv: server.NeverestBackend = .{
@@ -585,10 +544,12 @@ fn spawnAndServe(
     active_conns: *std.atomic.Value(usize),
     active_sse: *std.atomic.Value(usize),
     event_hub: *watcher.EventHub,
-) !std.Thread {
+) !Io.Future(void) {
     const server_stream = try listener.accept(io);
     _ = active_conns.fetchAdd(1, .monotonic);
-    return std.Thread.spawn(.{}, server.serveConnection, .{
+    errdefer server_stream.close(io);
+    errdefer _ = active_conns.fetchSub(1, .monotonic);
+    return Io.concurrent(io, server.serveConnection, .{
         std.testing.allocator, io, server_stream, "127.0.0.1", allowed_hosts, api_token, backend, active_conns, active_sse, event_hub,
     });
 }
@@ -663,7 +624,7 @@ test "integration: live TCP HTTP round-trips via server.serveConnection over SQL
             .allowed_hosts = "mail.example.com",
             .raw = "POST /accounts/gmail/sync?queue_only=1 HTTP/1.1\r\nHost: mail.example.com:443\r\nOrigin: https://mail.example.com\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
             .expected_status = "HTTP/1.1 200 OK\r\n",
-            .expected_substr = "\"ok\":true",
+            .expected_substr = "\"exit_code\":4",
             .expect_no_store = true,
         },
         .{
@@ -763,8 +724,8 @@ test "integration: live TCP HTTP round-trips via server.serveConnection over SQL
 
     for (cases, 0..) |c, idx| {
         var client = try addr.connect(io, .{ .mode = .stream });
-        const th = try spawnAndServe(io, &listener, c.allowed_hosts, "secret-tok", backend, &active_conns, &active_sse, &event_hub);
-        defer th.join();
+        var th = try spawnAndServe(io, &listener, c.allowed_hosts, "secret-tok", backend, &active_conns, &active_sse, &event_hub);
+        defer th.cancel(io);
 
         var wbuf: [4096]u8 = undefined;
         var cw = client.writer(io, &wbuf);
@@ -790,8 +751,8 @@ test "integration: live TCP HTTP round-trips via server.serveConnection over SQL
     // Keep-alive pipelined/sequential requests over a single TCP stream
     {
         var client = try addr.connect(io, .{ .mode = .stream });
-        const th = try spawnAndServe(io, &listener, "", "secret-tok", backend, &active_conns, &active_sse, &event_hub);
-        defer th.join();
+        var th = try spawnAndServe(io, &listener, "", "secret-tok", backend, &active_conns, &active_sse, &event_hub);
+        defer th.cancel(io);
 
         var wbuf: [4096]u8 = undefined;
         var cw = client.writer(io, &wbuf);
@@ -818,19 +779,19 @@ test "integration: EventHub waitForChange timeout expiry and cross-thread wake-u
     const v0 = hub.current(io);
 
     // Timeout expiry returns unchanged version without blocking indefinitely.
-    const timed_out_v = hub.waitForChange(io, v0, 0);
+    const timed_out_v = try hub.waitForChange(io, v0, 0);
     try std.testing.expectEqual(v0, timed_out_v);
 
     const Notifier = struct {
         fn run(h: *watcher.EventHub, io_ctx: Io) void {
-            io_ctx.sleep(.fromMilliseconds(20), .awake) catch {};
+            io_ctx.sleep(.fromMilliseconds(20), .awake) catch return;
             h.notify(io_ctx);
         }
     };
-    const th = try std.Thread.spawn(.{}, Notifier.run, .{ &hub, io });
-    defer th.join();
+    var th = try Io.concurrent(io, Notifier.run, .{ &hub, io });
+    defer th.cancel(io);
 
-    const v1 = hub.waitForChange(io, v0, 5);
+    const v1 = try hub.waitForChange(io, v0, 5);
     try std.testing.expectEqual(v0 + 1, v1);
 }
 

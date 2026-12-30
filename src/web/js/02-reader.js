@@ -372,7 +372,7 @@
     const isDraft = flags.includes("\\Draft") || /(^|\/)drafts$/i.test(m.mailbox || "");
     const delKey = `${m.account}:${m.mailbox}:${m.id}`;
     const isDeleteArmed = state.deleteArmedKey === delKey;
-    const archiveTarget = getArchiveMailbox(m.account);
+    const archiveTarget = getArchiveMailbox(m.account, m.mailbox);
     const canArchive = Boolean(archiveTarget) && archiveTarget !== m.mailbox;
     const ICONS = READER_ICONS;
     const isDarkUi = getEffectiveTheme() === "dark";

@@ -3,11 +3,20 @@
 //! CONNECT proxy terminating TLS with a private fixture CA.
 const std = @import("std");
 const tls = @import("test_tls");
+pub const native = @import("fake_graph_native.zig");
+pub const gmail = @import("fake_gmail.zig");
+pub const pim = @import("fake_graph_pim.zig");
+pub const google = @import("fake_google_pim.zig");
+pub const dav = @import("fake_dav.zig");
+pub const contacts = @import("fake_cloud_contacts.zig");
+pub const calendar_write = @import("fake_google_calendar_write.zig");
+pub const graph_calendar = @import("fake_graph_calendar_write.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
 const graph = "https://graph.microsoft.com/v1.0/me";
 const inbox = "/v1.0/me/mailFolders/id-inbox";
+const Target = enum { graph, gmail, people, calendar, dav_card_root, dav_card_shard, dav_cal_root, dav_cal_shard, dav_plain };
 
 pub const Server = struct {
     io: Io,
@@ -19,6 +28,16 @@ pub const Server = struct {
     sync_reads: std.atomic.Value(u32) = .init(0),
     writes: std.atomic.Value(u32) = .init(0),
     errors: std.atomic.Value(u32) = .init(0),
+    native_state: ?*native.State = null,
+    gmail_state: ?*gmail.State = null,
+    pim_state: ?*pim.State = null,
+    google_state: ?*google.State = null,
+    graph_contacts: ?*contacts.State = null,
+    google_contacts: ?*contacts.State = null,
+    google_calendar_write: ?*calendar_write.State = null,
+    graph_calendar_write: ?*graph_calendar.State = null,
+    dav_state: ?*dav.State = null,
+    dav_plain: bool = false,
 
     pub fn init(io: Io, context: *const tls.Context) !Server {
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -75,10 +94,27 @@ pub const Server = struct {
         var writer = stream.writer(self.io, &wb);
         if (!secure) {
             var plain: Plain = .{ .reader = &reader.interface, .writer = &writer.interface };
-            return self.requests(&plain, false);
+            return self.requests(&plain, if (self.dav_plain) .dav_plain else null);
         }
         const connect = mem.trimEnd(u8, (try reader.interface.takeDelimiter('\n')) orelse return error.EndOfStream, "\r");
-        if (!mem.startsWith(u8, connect, "CONNECT graph.microsoft.com:443 HTTP/")) return error.UnexpectedProxyDestination;
+        const target: Target = if (mem.startsWith(u8, connect, "CONNECT graph.microsoft.com:443 HTTP/"))
+            .graph
+        else if (self.gmail_state != null and mem.startsWith(u8, connect, "CONNECT gmail.googleapis.com:443 HTTP/"))
+            .gmail
+        else if ((self.google_state != null or self.google_contacts != null) and mem.startsWith(u8, connect, "CONNECT people.googleapis.com:443 HTTP/"))
+            .people
+        else if ((self.google_state != null or self.google_calendar_write != null) and mem.startsWith(u8, connect, "CONNECT www.googleapis.com:443 HTTP/"))
+            .calendar
+        else if (self.dav_state != null and mem.startsWith(u8, connect, "CONNECT contacts.icloud.com:443 HTTP/"))
+            .dav_card_root
+        else if (self.dav_state != null and mem.startsWith(u8, connect, "CONNECT p123-contacts.icloud.com:443 HTTP/"))
+            .dav_card_shard
+        else if (self.dav_state != null and mem.startsWith(u8, connect, "CONNECT caldav.icloud.com:443 HTTP/"))
+            .dav_cal_root
+        else if (self.dav_state != null and mem.startsWith(u8, connect, "CONNECT p123-caldav.icloud.com:443 HTTP/"))
+            .dav_cal_shard
+        else
+            return error.UnexpectedProxyDestination;
         while (true) {
             const header = mem.trimEnd(u8, (try reader.interface.takeDelimiter('\n')) orelse return error.EndOfStream, "\r");
             if (header.len == 0) break;
@@ -88,10 +124,10 @@ pub const Server = struct {
         if (reader.interface.bufferedLen() != 0) return error.UnexpectedProxyData;
         var session = try self.context.accept(self.io, stream);
         defer session.deinit();
-        return self.requests(&session, true);
+        return self.requests(&session, target);
     }
 
-    fn requests(self: *Server, peer: anytype, secure: bool) !void {
+    fn requests(self: *Server, peer: anytype, target: ?Target) !void {
         while (true) {
             var state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer state.deinit();
@@ -103,25 +139,61 @@ pub const Server = struct {
             const path = try arena.dupe(u8, words.next() orelse return error.InvalidRequest);
             var length: usize = 0;
             var authorized = false;
+            var depth: ?[]const u8 = null;
+            var match: ?[]const u8 = null;
+            var none_match: ?[]const u8 = null;
+            const credential = switch (target orelse .graph) {
+                .graph => "Bearer fake-graph-token",
+                .gmail => "Bearer fake-gmail-token",
+                .people => "Bearer fake-google-people-token",
+                .calendar => "Bearer fake-google-calendar-token",
+                .dav_card_root, .dav_card_shard, .dav_cal_root, .dav_cal_shard => "Basic Zml4dHVyZUBleGFtcGxlLmludmFsaWQ6ZmFrZS1kYXYtcGFzc3dvcmQ=",
+                .dav_plain => "Bearer fake-dav-token",
+            };
             while (true) {
                 const header = try peer.line(&line);
                 if (header.len == 0) break;
-                if (startsIgnoreCase(header, "authorization:")) authorized = mem.eql(u8, mem.trim(u8, header[14..], " \t"), "Bearer fake-graph-token");
+                if (startsIgnoreCase(header, "authorization:")) authorized = mem.eql(u8, mem.trim(u8, header[14..], " \t"), credential);
                 if (startsIgnoreCase(header, "content-length:")) length = try std.fmt.parseInt(usize, mem.trim(u8, header[15..], " \t"), 10);
+                if (startsIgnoreCase(header, "depth:")) depth = try arena.dupe(u8, mem.trim(u8, header[6..], " \t"));
+                if (startsIgnoreCase(header, "if-match:")) match = try arena.dupe(u8, mem.trim(u8, header[9..], " \t"));
+                if (startsIgnoreCase(header, "if-none-match:")) none_match = try arena.dupe(u8, mem.trim(u8, header[14..], " \t"));
             }
             if (!authorized or length > 1024 * 1024) return error.InvalidGraphCredentialOrBody;
             const body = try arena.alloc(u8, length);
             try peer.readExact(body);
-            const response = if (secure) self.syncResponse(arena, method, path, body) else self.watchResponse(arena, method, path);
+            const response = if (target) |which|
+                switch (which) {
+                    .graph => if (self.graph_contacts) |cloud| cloud.respond(arena, method, path, match, body) else if (self.graph_calendar_write) |cloud| cloud.respond(arena, method, path, match, body) else self.secureResponse(arena, method, path, body),
+                    .gmail => self.gmail_state.?.respond(arena, method, path, body),
+                    .people => if (self.google_contacts) |cloud| cloud.respond(arena, method, path, match, body) else self.google_state.?.people(arena, method, path, body),
+                    .calendar => if (self.google_calendar_write) |cloud| cloud.respond(arena, method, path, match, body) else self.google_state.?.calendar(arena, method, path, body),
+                    .dav_card_root => self.dav_state.?.respond(arena, .card_root, method, path, depth, body),
+                    .dav_card_shard => self.dav_state.?.respond(arena, .card_shard, method, path, depth, body),
+                    .dav_cal_root => self.dav_state.?.respond(arena, .cal_root, method, path, depth, body),
+                    .dav_cal_shard => self.dav_state.?.respond(arena, .cal_shard, method, path, depth, body),
+                    .dav_plain => if (mem.startsWith(u8, path, "/write-")) self.dav_state.?.writeFixture(arena, method, path, depth, match, none_match, body) else self.dav_state.?.respond(arena, .plain, method, path, depth, body),
+                }
+            else
+                self.watchResponse(arena, method, path);
             const reply = response catch |err| {
+                if (err == error.FixtureGraphReplyLost) return;
                 std.log.err("Unexpected fake Graph request {s} {s}: {s}", .{ method, path, @errorName(err) });
                 try peer.writeAll("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 return err;
             };
-            try peer.writeAll(try std.fmt.allocPrint(arena, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ reply.content_type, reply.body.len }));
+            try peer.writeAll(try std.fmt.allocPrint(arena, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n", .{ reply.status, if (reply.status == 200) "OK" else "Fixture", reply.content_type, reply.body.len }));
+            for (reply.headers) |header| try peer.writeAll(try std.fmt.allocPrint(arena, "{s}: {s}\r\n", .{ header.name, header.value }));
+            try peer.writeAll("\r\n");
             try peer.writeAll(reply.body);
             return;
         }
+    }
+
+    fn secureResponse(self: *Server, arena: Allocator, method: []const u8, path: []const u8, body: []const u8) !Reply {
+        if (self.pim_state) |state| if (pim.State.matches(path)) return state.respond(arena, method, path, body);
+        if (self.native_state) |state| return state.respond(arena, method, path, body);
+        return self.syncResponse(arena, method, path, body);
     }
 
     fn watchResponse(self: *Server, arena: Allocator, method: []const u8, path: []const u8) !Reply {
@@ -216,7 +288,7 @@ fn cursor(path: []const u8, prefix: []const u8) !u32 {
     const index = mem.find(u8, path, prefix) orelse return error.InvalidCursor;
     return std.fmt.parseInt(u32, path[index + prefix.len ..], 10);
 }
-const Reply = struct { body: []const u8, content_type: []const u8 = "application/json" };
+const Reply = native.Reply;
 fn json(arena: Allocator, value: anytype) !Reply {
     return .{ .body = try std.json.Stringify.valueAlloc(arena, value, .{}) };
 }

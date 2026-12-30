@@ -56,6 +56,8 @@ pub fn build(b: *std.Build) void {
     mod.addImport("himalaya", himalaya_dep.module("himalaya"));
     const carillon_dep = b.dependency("carillon", .{ .target = target, .optimize = optimize, .iconv = use_iconv });
     mod.addImport("carillon", carillon_dep.module("carillon"));
+    const neverest_dep = b.dependency("neverest", .{ .target = target, .optimize = optimize, .iconv = use_iconv });
+    mod.addImport("neverest_sync", neverest_dep.module("neverest"));
     mod.link_libc = true;
     if (target.result.os.tag == .macos) {
         if (b.option([]const u8, "macos-sdk", "macOS SDK path for explicit macOS targets")) |sdk| {
@@ -107,16 +109,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    const embedded_neverest = b.option([]const u8, "embedded-neverest", "Override the embedded Neverest executable (must support sync --pull-only)");
-
-    const platform = b.fmt("{s}-{s}", .{
-        @tagName(target.result.cpu.arch),
-        if (target.result.os.tag.isDarwin()) "darwin" else @tagName(target.result.os.tag),
-    });
-    exe.root_module.addAnonymousImport("embedded_neverest", .{
-        .root_source_file = prepareEmbeddedCli(b, "neverest", platform, embedded_neverest),
-    });
-
     // This declares intent for the executable to be installed into the
     // install prefix when running `zig build` (i.e. when executing the default
     // step). By default the install prefix is `zig-out/` but can be overridden
@@ -126,6 +118,8 @@ pub fn build(b: *std.Build) void {
     himalaya_step.dependOn(&install_himalaya.step);
     const carillon_step = b.step("carillon", "Install the standalone native Carillon CLI");
     carillon_step.dependOn(&b.addInstallArtifact(carillon_dep.artifact("carillon"), .{}).step);
+    const neverest_step = b.step("neverest", "Install the standalone native Neverest CLI");
+    neverest_step.dependOn(&b.addInstallArtifact(neverest_dep.artifact("neverest"), .{}).step);
     const install_exe = b.addInstallArtifact(exe, .{});
     b.getInstallStep().dependOn(&install_exe.step);
 
@@ -186,6 +180,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&himalaya_dep.builder.top_level_steps.get("test").?.step);
     test_step.dependOn(&carillon_dep.builder.top_level_steps.get("test").?.step);
+    test_step.dependOn(&neverest_dep.builder.top_level_steps.get("test").?.step);
 
     const e2e = b.addExecutable(.{
         .name = "test-isolated-e2e",
@@ -193,7 +188,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/test_isolated_e2e.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "himalaya", .module = himalaya_dep.module("himalaya") }, .{ .name = "test_tls", .module = carillon_dep.module("test_tls") } },
+            .imports = &.{ .{ .name = "himalaya", .module = himalaya_dep.module("himalaya") }, .{ .name = "test_tls", .module = carillon_dep.module("test_tls") }, .{ .name = "neverest_sync", .module = neverest_dep.module("neverest") } },
         }),
     });
     const e2e_run = b.addRunArtifact(e2e);
@@ -207,6 +202,8 @@ pub fn build(b: *std.Build) void {
     e2e_run.addArtifactArg(himalaya_dep.artifact("himalaya"));
     e2e_run.addArg("--carillon");
     e2e_run.addArtifactArg(carillon_dep.artifact("carillon"));
+    e2e_run.addArg("--neverest");
+    e2e_run.addArtifactArg(neverest_dep.artifact("neverest"));
     if (bundle_macos_app and target.result.os.tag == .macos and target.query.isNative()) {
         const webview_driver = b.addSystemCommand(&.{ "swiftc", "-O", "-framework", "AppKit", "-framework", "WebKit" });
         webview_driver.addFileArg(b.path("macos/EmailFrameKeyMonitor.swift"));
@@ -216,6 +213,10 @@ pub fn build(b: *std.Build) void {
         e2e_run.addFileArg(webview_driver.addOutputFileArg("webview-driver"));
     }
     b.step("test-e2e", "Run the isolated end-to-end test").dependOn(&e2e_run.step);
+    const native_e2e_run = b.addRunArtifact(e2e);
+    native_e2e_run.addArg("--native-only");
+    native_e2e_run.addArtifactArg(neverest_dep.artifact("neverest"));
+    b.step("test-neverest-e2e", "Run native Neverest integration tests").dependOn(&native_e2e_run.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
@@ -340,17 +341,4 @@ fn addMacosApp(
     const app_step = b.step("app", "Bundle macOS Cairn.app");
     app_step.dependOn(&install_app.step);
     return .{ .directory = app_dir, .install = &install_app.step };
-}
-
-fn prepareEmbeddedCli(b: *std.Build, name: []const u8, platform: []const u8, source: ?[]const u8) std.Build.LazyPath {
-    const prepare = b.addSystemCommand(&.{"bash"});
-    prepare.addFileArg(b.path("tools/prepare_embedded_cli.sh"));
-    prepare.addArgs(&.{ name, platform });
-    const output = prepare.addOutputFileArg(name);
-    if (source) |path| prepare.addFileArg(.{ .cwd_relative = path }) else prepare.addArg("");
-    if (std.mem.eql(u8, name, "neverest")) {
-        prepare.addFileArg(b.path("tools/patches/neverest-pull-only.patch"));
-        prepare.addFileArg(b.path("tools/build_neverest.sh"));
-    }
-    return output;
 }

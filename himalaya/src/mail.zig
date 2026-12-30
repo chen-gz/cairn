@@ -37,7 +37,7 @@ const ws = " \t\r\n";
 
 /// Split RFC 5322 mailbox lists while respecting quoted names, quoted local
 /// parts, comments, angle addresses, domain literals and group delimiters.
-fn addresses(arena: Allocator, raw: []const u8) ![]const []const u8 {
+pub fn addresses(arena: Allocator, raw: []const u8) ![]const []const u8 {
     var result: std.ArrayList([]const u8) = .empty;
     var token: std.ArrayList(u8) = .empty;
     var quoted = false;
@@ -177,7 +177,7 @@ fn uncomment(arena: Allocator, raw: []const u8) ![]const u8 {
     return clean.toOwnedSlice(arena);
 }
 
-fn messageId(arena: Allocator, raw: []const u8) !?[]const u8 {
+pub fn messageId(arena: Allocator, raw: []const u8) !?[]const u8 {
     const clean = mem.trim(u8, try uncomment(arena, raw), ws);
     if (mem.findScalar(u8, clean, '<')) |start| {
         const end = mem.findScalarPos(u8, clean, start + 1, '>') orelse return null;
@@ -213,7 +213,7 @@ fn offsetMinutes(zone: []const u8) ?i32 {
     return null;
 }
 
-fn dateInstant(arena: Allocator, raw: []const u8) !?[]const u8 {
+pub fn dateInstant(arena: Allocator, raw: []const u8) !?[]const u8 {
     const clean = try uncomment(arena, raw);
     const text = if (mem.findScalar(u8, clean, ',')) |comma| clean[comma + 1 ..] else clean;
     var squeezed: std.ArrayList(u8) = .empty;

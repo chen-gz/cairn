@@ -45,23 +45,25 @@ pub const Imap = struct {
     starttls: ?bool = null,
     sasl_ir: ?bool = null,
     idle_seconds: u32 = 600,
-    poll_seconds: u32 = 60,
-    poll_only: bool = false,
 };
 
-pub const Graph = struct {
-    endpoint: []const u8 = "https://graph.microsoft.com/v1.0",
-    user_id: []const u8 = "me",
-    mailbox: []const u8 = "inbox",
-    credential: Credential,
-    poll_seconds: u32 = 60,
+pub const Smtp = struct {
+    server: []const u8,
+    starttls: ?bool = null,
+    auth: ?Auth = null,
+
+    pub const Auth = struct {
+        username: []const u8,
+        mechanism: enum { plain, xoauth2 },
+        credential: Credential,
+    };
 };
 
-pub const Backend = enum { imap, msgraph };
+pub const Backend = enum { imap };
 pub const Account = struct {
     name: []const u8,
     is_default: bool = false,
-    backend: union(Backend) { imap: Imap, msgraph: Graph },
+    backend: union(Backend) { imap: Imap },
 };
 
 pub const Config = struct {
@@ -121,7 +123,7 @@ pub const Config = struct {
         return result.toOwnedSlice(arena);
     }
 
-    fn credential(self: Config, arena: Allocator, name: []const u8, comptime key: []const u8) !Credential {
+    pub fn credential(self: Config, arena: Allocator, name: []const u8, comptime key: []const u8) !Credential {
         var index = self.documents.len;
         while (index > 0) {
             index -= 1;
@@ -150,20 +152,19 @@ pub const Config = struct {
             const document = self.documents[index];
             const has_imap = hasAny(arena, document, name, &.{"imap.server"});
             const has_graph = hasAny(arena, document, name, &.{ "msgraph.auth.token.command", "msgraph.auth.token.raw" });
-            if (has_imap and has_graph) return error.AmbiguousBackend;
             if (has_imap) return .imap;
-            if (has_graph) return .msgraph;
+            if (has_graph) return error.ImapWatcherRequired;
         }
         return error.NoMailBackend;
     }
 
-    fn usesOAuth(self: Config, arena: Allocator, name: []const u8) !bool {
+    fn usesOAuth(self: Config, arena: Allocator, name: []const u8, comptime protocol: []const u8) !bool {
         var index = self.documents.len;
         while (index > 0) {
             index -= 1;
             const document = self.documents[index];
-            const plain = hasAny(arena, document, name, &.{ "imap.sasl.plain.username", "imap.sasl.plain.password.command", "imap.sasl.plain.password.raw" });
-            const oauth = hasAny(arena, document, name, &.{ "imap.sasl.xoauth2.username", "imap.sasl.xoauth2.token.command", "imap.sasl.xoauth2.token.raw" });
+            const plain = hasAny(arena, document, name, &.{ protocol ++ ".sasl.plain.username", protocol ++ ".sasl.plain.password.command", protocol ++ ".sasl.plain.password.raw" });
+            const oauth = hasAny(arena, document, name, &.{ protocol ++ ".sasl.xoauth2.username", protocol ++ ".sasl.xoauth2.token.command", protocol ++ ".sasl.xoauth2.token.raw" });
             if (plain and oauth) return error.AmbiguousCredential;
             if (plain or oauth) return oauth;
         }
@@ -178,40 +179,47 @@ pub const Config = struct {
 
     pub fn account(self: Config, arena: Allocator, name: []const u8) !Account {
         const is_default = (try self.boolean(arena, name, "default")) orelse false;
-        const kind = try self.backend(arena, name);
-        if (kind == .imap) {
-            const server = self.string(arena, name, "imap.server") orelse return error.InvalidImapServer;
-            const oauth = try self.usesOAuth(arena, name);
-            return .{
-                .name = name,
-                .is_default = is_default,
-                .backend = .{ .imap = .{
-                    .server = server,
-                    .mailbox = self.string(arena, name, "imap.mailbox") orelse "INBOX",
-                    .username = self.string(arena, name, if (oauth) "imap.sasl.xoauth2.username" else "imap.sasl.plain.username") orelse return error.UsernameNotConfigured,
-                    .mechanism = if (oauth) .xoauth2 else .plain,
-                    .credential = if (oauth)
-                        try self.credential(arena, name, "imap.sasl.xoauth2.token")
-                    else
-                        try self.credential(arena, name, "imap.sasl.plain.password"),
-                    .starttls = try self.boolean(arena, name, "imap.starttls"),
-                    .sasl_ir = try self.boolean(arena, name, "imap.sasl-ir"),
-                    .idle_seconds = try self.duration(arena, name, "imap.watch.idle.timeout", 600),
-                    .poll_seconds = try self.duration(arena, name, "imap.watch.poll.interval", 60),
-                    .poll_only = mem.eql(u8, self.string(arena, name, "imap.watch.method") orelse "", "poll"),
-                } },
-            };
-        }
+        _ = try self.backend(arena, name);
+        const server = self.string(arena, name, "imap.server") orelse return error.InvalidImapServer;
+        const oauth = try self.usesOAuth(arena, name, "imap");
         return .{
             .name = name,
             .is_default = is_default,
-            .backend = .{ .msgraph = .{
-                .endpoint = self.string(arena, name, "msgraph.endpoint") orelse "https://graph.microsoft.com/v1.0",
-                .user_id = self.string(arena, name, "msgraph.user-id") orelse "me",
-                .mailbox = self.string(arena, name, "msgraph.mailbox") orelse "inbox",
-                .credential = try self.credential(arena, name, "msgraph.auth.token"),
-                .poll_seconds = try self.duration(arena, name, "msgraph.watch.poll.interval", 60),
+            .backend = .{ .imap = .{
+                .server = server,
+                .mailbox = self.string(arena, name, "imap.mailbox") orelse "INBOX",
+                .username = self.string(arena, name, if (oauth) "imap.sasl.xoauth2.username" else "imap.sasl.plain.username") orelse return error.UsernameNotConfigured,
+                .mechanism = if (oauth) .xoauth2 else .plain,
+                .credential = if (oauth)
+                    try self.credential(arena, name, "imap.sasl.xoauth2.token")
+                else
+                    try self.credential(arena, name, "imap.sasl.plain.password"),
+                .starttls = try self.boolean(arena, name, "imap.starttls"),
+                .sasl_ir = try self.boolean(arena, name, "imap.sasl-ir"),
+                .idle_seconds = try self.duration(arena, name, "imap.watch.idle.timeout", 600),
             } },
+        };
+    }
+
+    pub fn smtp(self: Config, arena: Allocator, name: []const u8) !?Smtp {
+        if (self.raw(arena, name, "smtp.server") == null) return null;
+        const server = self.string(arena, name, "smtp.server") orelse return error.InvalidSmtpServer;
+        const starttls = try self.boolean(arena, name, "smtp.starttls");
+        const oauth = self.usesOAuth(arena, name, "smtp") catch |err| switch (err) {
+            error.CredentialNotConfigured => return .{ .server = server, .starttls = starttls },
+            else => return err,
+        };
+        return .{
+            .server = server,
+            .starttls = starttls,
+            .auth = .{
+                .username = self.string(arena, name, if (oauth) "smtp.sasl.xoauth2.username" else "smtp.sasl.plain.username") orelse return error.UsernameNotConfigured,
+                .mechanism = if (oauth) .xoauth2 else .plain,
+                .credential = if (oauth)
+                    try self.credential(arena, name, "smtp.sasl.xoauth2.token")
+                else
+                    try self.credential(arena, name, "smtp.sasl.plain.password"),
+            },
         };
     }
 };
@@ -274,7 +282,10 @@ test "watcher configuration merges Cairn definitions and supports provider crede
     ;
     const overlay =
         \\[accounts.outlook]
-        \\msgraph.watch.poll.interval = "2m"
+        \\imap.server = "imaps://outlook.office365.com:993"
+        \\imap.sasl.xoauth2.username = "outlook@example.invalid"
+        \\imap.sasl.xoauth2.token.raw = "fixture-imap-token"
+        \\imap.watch.idle.timeout = "2m"
     ;
     const config: Config = .{ .documents = &.{ base, overlay } };
     try std.testing.expectEqual(@as(usize, 2), (try config.names(arena)).len);
@@ -282,9 +293,11 @@ test "watcher configuration merges Cairn definitions and supports provider crede
     try std.testing.expectEqual(.xoauth2, gmail.mechanism);
     try std.testing.expectEqual(@as(u32, 600), gmail.idle_seconds);
     try std.testing.expectEqualStrings("secret-tool", gmail.credential.command[0]);
-    const outlook = (try config.account(arena, "outlook")).backend.msgraph;
-    try std.testing.expectEqual(@as(u32, 120), outlook.poll_seconds);
-    try std.testing.expectEqualStrings("fixture", try outlook.credential.resolve(arena, std.testing.io));
+    const outlook = (try config.account(arena, "outlook")).backend.imap;
+    try std.testing.expectEqual(@as(u32, 120), outlook.idle_seconds);
+    try std.testing.expectEqualStrings("fixture-imap-token", try outlook.credential.resolve(arena, std.testing.io));
+    const legacy: Config = .{ .documents = &.{base} };
+    try std.testing.expectError(error.ImapWatcherRequired, legacy.account(arena, "outlook"));
 }
 
 test "later credentials override the old mechanism and support multiline command arrays" {

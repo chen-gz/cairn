@@ -2,22 +2,24 @@ const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const native_db = @import("himalaya").db;
 
 pub const max_sqlite_output: usize = 64 * 1024 * 1024; // 64 MiB
 
 const max_idle_conns: usize = 4;
-const busy_timeout_ms: c_int = 5000;
 
 pub const Error = error{
     SqliteFailed,
     SqliteReadOnly,
     SqliteOutputTooLarge,
     OutOfMemory,
+    Canceled,
 };
 
 // Minimal C API subset for in-process read-only queries (avoids @cImport / header paths).
-const sqlite3 = opaque {};
-const sqlite3_stmt = opaque {};
+const sqlite3 = native_db.Sqlite;
+const sqlite3_stmt = native_db.SqliteStatement;
+const QueryControl = native_db.QueryControl;
 
 const SQLITE_OK: c_int = 0;
 const SQLITE_READONLY: c_int = 8;
@@ -36,7 +38,6 @@ const SQLITE_NULL: c_int = 5;
 const c = struct {
     extern "c" fn sqlite3_open_v2(filename: [*:0]const u8, ppDb: *?*sqlite3, flags: c_int, zVfs: ?[*:0]const u8) c_int;
     extern "c" fn sqlite3_close_v2(db: *sqlite3) c_int;
-    extern "c" fn sqlite3_busy_timeout(db: *sqlite3, ms: c_int) c_int;
     extern "c" fn sqlite3_prepare_v2(db: *sqlite3, zSql: [*]const u8, nByte: c_int, ppStmt: *?*sqlite3_stmt, pzTail: ?*?[*]const u8) c_int;
     extern "c" fn sqlite3_finalize(pStmt: *sqlite3_stmt) c_int;
     extern "c" fn sqlite3_step(pStmt: *sqlite3_stmt) c_int;
@@ -48,6 +49,7 @@ const c = struct {
     extern "c" fn sqlite3_column_text(pStmt: *sqlite3_stmt, iCol: c_int) ?[*]const u8;
     extern "c" fn sqlite3_column_bytes(pStmt: *sqlite3_stmt, iCol: c_int) c_int;
     extern "c" fn sqlite3_exec(db: *sqlite3, sql: [*:0]const u8, callback: ?*const anyopaque, ctx: ?*anyopaque, errmsg: ?*?[*:0]u8) c_int;
+    extern "c" fn sqlite3_get_autocommit(db: *sqlite3) c_int;
     extern "c" fn sqlite3_errmsg(db: *sqlite3) [*:0]const u8;
 };
 
@@ -83,12 +85,13 @@ pub const Pool = struct {
 
     fn acquire(self: *Pool, io: Io, db_path: []const u8) Error!Handle {
         const st = Io.Dir.cwd().statFile(io, db_path, .{}) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
             std.log.err("sqlite3 stat failed ({s}): {s}", .{ db_path, @errorName(err) });
             return error.SqliteFailed;
         };
         const inode: u64 = @intCast(st.inode);
 
-        self.mutex.lockUncancelable(io);
+        try self.mutex.lock(io);
         const same_file = self.db_path.len > 0 and mem.eql(u8, self.db_path, db_path) and self.inode == inode;
         if (same_file and self.idle_len > 0) {
             self.idle_len -= 1;
@@ -97,22 +100,26 @@ pub const Pool = struct {
             self.mutex.unlock(io);
             return .{ .db = db, .inode = inode };
         }
+        var retired: [max_idle_conns]?*sqlite3 = @splat(null);
         if (!same_file) {
-            for (self.idle[0..self.idle_len]) |slot| {
-                if (slot) |db| _ = c.sqlite3_close_v2(db);
-            }
-            self.idle = @splat(null);
-            self.idle_len = 0;
             const path_copy = self.gpa.dupe(u8, db_path) catch {
                 self.mutex.unlock(io);
                 return error.OutOfMemory;
             };
+            retired = self.idle;
+            self.idle = @splat(null);
+            self.idle_len = 0;
             if (self.db_path.len > 0) self.gpa.free(self.db_path);
             self.db_path = path_copy;
             self.inode = inode;
         }
         self.mutex.unlock(io);
 
+        // Closing SQLite can perform filesystem I/O. Keep it outside the
+        // pool mutex so other requests can check out current connections.
+        for (retired) |slot| {
+            if (slot) |db| _ = c.sqlite3_close_v2(db);
+        }
         const db = try openReadOnly(db_path);
         return .{ .db = db, .inode = inode };
     }
@@ -152,14 +159,13 @@ fn openReadOnly(db_path: []const u8) Error!*sqlite3 {
         }
         return error.SqliteFailed;
     }
-    const db = db_opt.?;
-    _ = c.sqlite3_busy_timeout(db, busy_timeout_ms);
-    return db;
+    return db_opt.?;
 }
 
 /// Executes a single read-only SQL query and returns a JSON array matching `sqlite3 -json`.
 pub fn queryJson(pool: ?*Pool, io: Io, arena: Allocator, db_path: []const u8, sql: []const u8) Error![]u8 {
     if (sql.len > std.math.maxInt(c_int)) return error.SqliteFailed;
+    try Io.checkCancel(io);
 
     var pooled_handle: ?Handle = null;
     const db: *sqlite3 = if (pool) |p| blk: {
@@ -175,30 +181,58 @@ pub fn queryJson(pool: ?*Pool, io: Io, arena: Allocator, db_path: []const u8, sq
         }
     }
 
-    return queryOnConnection(db, arena, sql);
+    var control: QueryControl = .{ .io = io };
+    try control.install(db);
+    defer QueryControl.uninstall(db);
+    return queryOnConnection(db, &control, arena, sql);
 }
 
 pub fn queryPairJson(pool: ?*Pool, io: Io, arena: Allocator, db_path: []const u8, first: []const u8, second: []const u8) Error![2][]u8 {
+    try Io.checkCancel(io);
     const handle = if (pool) |p| try p.acquire(io, db_path) else Handle{ .db = try openReadOnly(db_path), .inode = 0 };
     const db = handle.db;
-    defer if (pool) |p| p.release(io, db_path, handle) else {
-        _ = c.sqlite3_close_v2(db);
-    };
-    if (c.sqlite3_exec(db, "BEGIN", null, null, null) != SQLITE_OK) return error.SqliteFailed;
-    defer _ = c.sqlite3_exec(db, "ROLLBACK", null, null, null);
-    return .{ try queryOnConnection(db, arena, first), try queryOnConnection(db, arena, second) };
+    var reusable = true;
+    defer {
+        if (pool != null and reusable) {
+            pool.?.release(io, db_path, handle);
+        } else {
+            _ = c.sqlite3_close_v2(db);
+        }
+    }
+    var control: QueryControl = .{ .io = io };
+    try control.install(db);
+    var transaction_started = false;
+    defer {
+        // Clear the canceled task's hooks before rolling back or pooling.
+        QueryControl.uninstall(db);
+        if (transaction_started and c.sqlite3_get_autocommit(db) == 0 and c.sqlite3_exec(db, "ROLLBACK", null, null, null) != SQLITE_OK) {
+            reusable = false;
+        }
+    }
+    const begin_rc = c.sqlite3_exec(db, "BEGIN", null, null, null);
+    transaction_started = begin_rc == SQLITE_OK;
+    try control.check();
+    if (!transaction_started) return error.SqliteFailed;
+    const first_result = try queryOnConnection(db, &control, arena, first);
+    errdefer arena.free(first_result);
+    const second_result = try queryOnConnection(db, &control, arena, second);
+    return .{ first_result, second_result };
 }
 
-fn queryOnConnection(db: *sqlite3, arena: Allocator, sql: []const u8) Error![]u8 {
+fn queryOnConnection(db: *sqlite3, control: *QueryControl, arena: Allocator, sql: []const u8) Error![]u8 {
     if (sql.len > std.math.maxInt(c_int)) return error.SqliteFailed;
+    try control.check();
     var stmt_opt: ?*sqlite3_stmt = null;
     const prep_rc = c.sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt_opt, null);
+    defer if (stmt_opt) |stmt| {
+        _ = c.sqlite3_finalize(stmt);
+    };
+    try control.check();
     if (prep_rc != SQLITE_OK or stmt_opt == null) {
         std.log.err("sqlite3 prepare failed: {s}", .{mem.span(c.sqlite3_errmsg(db))});
         return error.SqliteFailed;
     }
     const stmt = stmt_opt.?;
-    defer _ = c.sqlite3_finalize(stmt);
 
     var out: Io.Writer.Allocating = .init(arena);
     errdefer out.deinit();
@@ -210,6 +244,7 @@ fn queryOnConnection(db: *sqlite3, arena: Allocator, sql: []const u8) Error![]u8
     var row_idx: usize = 0;
     while (true) {
         const step_rc = c.sqlite3_step(stmt);
+        try control.check();
         if (step_rc == SQLITE_DONE) break;
         if (step_rc != SQLITE_ROW) {
             if (step_rc == SQLITE_READONLY) return error.SqliteReadOnly;
@@ -318,4 +353,106 @@ test "in-process sqlite queryJson serializes types, escapes strings, and invalid
 
     const j3 = try queryJson(&pool, io, arena, db_path, "SELECT s FROM t;");
     try std.testing.expectEqualStrings("[{\"s\":\"replaced\"}]", j3);
+}
+
+test "canceling a long SQLite query rolls back the read transaction and preserves the pool" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.join(arena, &.{ root, "test.db" });
+    try seedTestDatabase(arena, db_path, "CREATE TABLE t (i INTEGER); INSERT INTO t VALUES (42);");
+
+    var pool = Pool.init(std.testing.allocator);
+    defer pool.deinit();
+    _ = try queryJson(&pool, io, arena, db_path, "SELECT i FROM t;");
+    const connection = pool.idle[0].?;
+
+    const long_query =
+        "WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<1000000000) SELECT sum(x) AS total FROM n;";
+    const Runner = struct {
+        fn run(p: *Pool, ctx: Io, a: Allocator, path: []const u8, started: *Io.Event) Error![2][]u8 {
+            started.set(ctx);
+            return queryPairJson(p, ctx, a, path, "SELECT i FROM t;", long_query);
+        }
+    };
+    var started: Io.Event = .unset;
+    var task = try Io.concurrent(io, Runner.run, .{ &pool, io, arena, db_path, &started });
+    defer _ = task.cancel(io) catch {};
+    try started.wait(io);
+    try Io.sleep(io, .fromMilliseconds(50), .awake);
+
+    const start = Io.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.Canceled, task.cancel(io));
+    try std.testing.expect(start.untilNow(io, .awake).toMilliseconds() < 1000);
+
+    // The interrupted read transaction must be closed before reuse.
+    try std.testing.expectEqual(@as(usize, 1), pool.idle_len);
+    try std.testing.expectEqual(connection, pool.idle[0].?);
+    try std.testing.expect(c.sqlite3_get_autocommit(connection) != 0);
+    const pair = try queryPairJson(&pool, io, arena, db_path, "SELECT i FROM t;", "SELECT count(*) AS total FROM t;");
+    try std.testing.expectEqualStrings("[{\"i\":42}]", pair[0]);
+    try std.testing.expectEqualStrings("[{\"total\":1}]", pair[1]);
+}
+
+test "SQLite lock waits are cancelable and queries recover when the writer unlocks" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.join(arena, &.{ root, "test.db" });
+    try seedTestDatabase(arena, db_path, "CREATE TABLE t (i INTEGER); INSERT INTO t VALUES (42);");
+
+    var pool = Pool.init(std.testing.allocator);
+    defer pool.deinit();
+    const query = "SELECT i FROM t;";
+    _ = try queryJson(&pool, io, arena, db_path, query);
+    const connection = pool.idle[0].?;
+
+    var writer_opt: ?*sqlite3 = null;
+    const open_rc = c.sqlite3_open_v2(try arena.dupeSentinel(u8, db_path, 0), &writer_opt, SQLITE_OPEN_READWRITE, null);
+    defer if (writer_opt) |writer| {
+        _ = c.sqlite3_close_v2(writer);
+    };
+    try std.testing.expectEqual(SQLITE_OK, open_rc);
+    const writer = writer_opt.?;
+    try std.testing.expectEqual(SQLITE_OK, c.sqlite3_exec(writer, "BEGIN EXCLUSIVE", null, null, null));
+    defer if (c.sqlite3_get_autocommit(writer) == 0) {
+        _ = c.sqlite3_exec(writer, "ROLLBACK", null, null, null);
+    };
+
+    const Runner = struct {
+        fn run(p: *Pool, ctx: Io, a: Allocator, path: []const u8, started: *Io.Event) Error![]u8 {
+            started.set(ctx);
+            return queryJson(p, ctx, a, path, query);
+        }
+    };
+    {
+        var started: Io.Event = .unset;
+        var task = try Io.concurrent(io, Runner.run, .{ &pool, io, arena, db_path, &started });
+        defer _ = task.cancel(io) catch {};
+        try started.wait(io);
+        try Io.sleep(io, .fromMilliseconds(50), .awake);
+        const start = Io.Timestamp.now(io, .awake);
+        try std.testing.expectError(error.Canceled, task.cancel(io));
+        try std.testing.expect(start.untilNow(io, .awake).toMilliseconds() < 1000);
+        try std.testing.expectEqual(connection, pool.idle[0].?);
+    }
+    {
+        var started: Io.Event = .unset;
+        var task = try Io.concurrent(io, Runner.run, .{ &pool, io, arena, db_path, &started });
+        defer _ = task.cancel(io) catch {};
+        try started.wait(io);
+        try Io.sleep(io, .fromMilliseconds(50), .awake);
+        try std.testing.expectEqual(SQLITE_OK, c.sqlite3_exec(writer, "ROLLBACK", null, null, null));
+        try std.testing.expectEqualStrings("[{\"i\":42}]", try task.await(io));
+    }
+    try std.testing.expectEqual(connection, pool.idle[0].?);
+    try std.testing.expectEqualStrings("[{\"i\":42}]", try queryJson(&pool, io, arena, db_path, query));
 }

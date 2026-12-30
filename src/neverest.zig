@@ -6,6 +6,9 @@ const Allocator = mem.Allocator;
 const mime = @import("mime.zig");
 const account_config = @import("account_config.zig");
 const himalaya = @import("himalaya");
+pub const native = @import("neverest_sync");
+const network_timeout = @import("carillon").timeout;
+const sync_result = @import("sync_result.zig");
 pub const sqlite = @import("sqlite.zig");
 const rfc5322 = @import("rfc5322.zig");
 const toml_util = @import("toml_util.zig");
@@ -19,7 +22,6 @@ pub const parseFromFromToml = toml_util.parseFromFromToml;
 
 pub const max_sqlite_output = sqlite.max_sqlite_output;
 pub const max_object_bytes: usize = 64 * 1024 * 1024; // 64 MiB
-pub const max_sync_output: usize = 16 * 1024 * 1024; // 16 MiB
 
 pub const AccountInfo = struct {
     name: []const u8,
@@ -32,12 +34,52 @@ pub const AccountInfo = struct {
 
 pub const MailboxInfo = struct {
     name: []const u8,
+    id: []const u8 = "",
+    display_name: ?[]const u8 = null,
+    source: ?[]const u8 = null,
     total: usize,
     unread: usize,
     role: ?[]const u8 = null,
 };
 
 pub const SyncMode = enum { full, queue_only, intents_only, pull_only };
+
+/// Serializes sync and account setup, and wakes callers when the owner
+/// releases the store. The callback is set once before the server starts.
+pub const SyncGate = struct {
+    running: std.atomic.Value(bool) = .init(false),
+    mutex: Io.Mutex = .init,
+    changed: Io.Condition = .init,
+    completion: ?Completion = null,
+
+    pub const Completion = struct {
+        context: *anyopaque,
+        notify: *const fn (*anyopaque, Io) void,
+    };
+
+    pub fn acquire(self: *SyncGate) StoreError!void {
+        if (self.running.swap(true, .acq_rel)) return error.SyncInProgress;
+    }
+
+    pub fn isRunning(self: *const SyncGate) bool {
+        return self.running.load(.acquire);
+    }
+
+    pub fn release(self: *SyncGate, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        self.running.store(false, .release);
+        self.changed.broadcast(io);
+        self.mutex.unlock(io);
+        if (self.completion) |completion| completion.notify(completion.context, io);
+    }
+
+    pub fn waitUntilIdle(self: *SyncGate, io: Io, timeout: Io.Timeout) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const deadline = timeout.toDeadline(io);
+        while (self.isRunning()) try self.changed.waitTimeout(io, &self.mutex, deadline);
+    }
+};
 
 pub const SearchScope = enum {
     mailbox,
@@ -92,6 +134,7 @@ pub const ListResult = struct {
 pub const StoreError = error{
     AccountNotFound,
     AmbiguousEmailId,
+    AmbiguousMailbox,
     InvalidObjectHash,
     BodyNotHydrated,
     SqliteFailed,
@@ -145,6 +188,11 @@ const not_dup_shadow_sql =
 
 const visible_item_sql = not_pending_removal_sql ++ " AND " ++ not_dup_shadow_sql;
 
+// A mailbox name is a convenient route key while unique in its account.
+// Named sources can expose the same folder name; use the storage identity
+// for those folders so their local sequences cannot be confused.
+const mailbox_route_sql = "CASE WHEN EXISTS (SELECT 1 FROM collections other WHERE other.account=c.account AND other.kind=c.kind AND other.name=c.name AND other.id<>c.id) THEN c.id ELSE c.name END";
+
 // Latest non-parked queued flags take precedence over the stored marks.
 const pending_flags_sql =
     "(SELECT json_extract(q.payload, '$.flags') FROM queue q " ++
@@ -170,10 +218,23 @@ pub const Store = struct {
     default_account: ?[]const u8 = null,
     xdg_config_home: []const u8 = "",
     home_dir: []const u8 = "",
-    neverest_bin: []const u8 = "neverest",
+    gpa: Allocator = std.heap.page_allocator,
+    sync_options: native.graph.Options = .{},
     write_mutex: ?*Io.Mutex = null,
-    sync_running: ?*std.atomic.Value(bool) = null,
+    sync_gate: ?*SyncGate = null,
     db_pool: ?*sqlite.Pool = null,
+
+    pub fn beginSync(self: Store) StoreError!void {
+        if (self.sync_gate) |gate| try gate.acquire();
+    }
+
+    pub fn endSync(self: Store) void {
+        if (self.sync_gate) |gate| gate.release(self.io);
+    }
+
+    pub fn waitUntilIdle(self: Store, timeout: Io.Timeout) !void {
+        if (self.sync_gate) |gate| try gate.waitUntilIdle(self.io, timeout);
+    }
 
     pub fn dbPath(self: Store, arena: Allocator) ![]u8 {
         return std.fmt.allocPrint(arena, "{s}/pimdir.db", .{self.store_root});
@@ -188,6 +249,7 @@ pub const Store = struct {
         const db = try self.dbPath(arena);
         return sqlite.queryJson(self.db_pool, self.io, arena, db, sql) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
             else => {
                 std.log.err("in-process SQLite failed: {s}", .{@errorName(err)});
                 return StoreError.SqliteFailed;
@@ -266,6 +328,7 @@ pub const Store = struct {
     const RawMailboxRow = struct {
         id: []const u8,
         name: []const u8,
+        route: []const u8,
         total: usize,
         unread: usize,
         role: ?[]const u8 = null,
@@ -282,6 +345,7 @@ pub const Store = struct {
             arena,
             \\SELECT c.id AS id,
             \\       c.name AS name,
+            \\       {s} AS route,
             \\       {s} AS role,
             \\       (SELECT count(*) FROM items i WHERE i.collection = c.id AND i.deleted = 0 AND {s}) AS total,
             \\       (SELECT count(*) FROM items i WHERE i.collection = c.id AND i.deleted = 0 AND {s} AND {s}) AS unread
@@ -289,7 +353,7 @@ pub const Store = struct {
             \\WHERE c.kind = 'message/rfc822' AND c.account = {s} AND {s}
             \\ORDER BY c.name;
         ,
-            .{ role_column, visible_item_sql, effective_unread_sql, visible_item_sql, q_acc, visible_collection_sql },
+            .{ mailbox_route_sql, role_column, visible_item_sql, effective_unread_sql, visible_item_sql, q_acc, visible_collection_sql },
         );
         const json = try self.queryJson(arena, sql);
         const rows = try std.json.parseFromSliceLeaky([]RawMailboxRow, arena, json, .{
@@ -304,8 +368,16 @@ pub const Store = struct {
             for (roles, 0..) |role, i| aliases[i] = self.configValue(arena, cfg, account, "mailbox.alias", role) catch null;
         }
         for (rows, 0..) |r, i| {
+            const source = if (mem.startsWith(u8, r.id, account) and r.id.len > account.len + 1 and r.id[account.len] == '/') blk: {
+                const rest = r.id[account.len + 1 ..];
+                const slash = mem.findScalar(u8, rest, '/') orelse break :blk null;
+                break :blk rest[0..slash];
+            } else null;
             out[i] = .{
-                .name = r.name,
+                .name = r.route,
+                .id = r.id,
+                .display_name = if (mem.eql(u8, r.route, r.name)) null else r.name,
+                .source = source,
                 .total = r.total,
                 .unread = r.unread,
                 .role = r.role,
@@ -408,7 +480,7 @@ pub const Store = struct {
 
         if (scope == .mailbox) {
             const q_mb = try sqlQuote(arena, mailbox);
-            const clause = try std.fmt.allocPrint(arena, " AND c.name = {s}", .{q_mb});
+            const clause = try std.fmt.allocPrint(arena, " AND (c.id = {s} OR (c.name = {s} AND NOT EXISTS (SELECT 1 FROM collections exact WHERE exact.id={s} AND exact.account=c.account AND exact.kind=c.kind)))", .{ q_mb, q_mb, q_mb });
             try where.appendSlice(arena, clause);
         }
 
@@ -454,7 +526,7 @@ pub const Store = struct {
             \\SELECT i.seq AS id,
             \\       c.id AS collection_id,
             \\       c.account AS account,
-            \\       c.name AS mailbox,
+            \\       {s} AS mailbox,
             \\       coalesce(s.uid, '') AS message_id,
             \\       coalesce(s.title, '') AS subject,
             \\       coalesce(s.sender, '') AS "from",
@@ -473,7 +545,7 @@ pub const Store = struct {
             \\ORDER BY coalesce(s.date, '') DESC, i.seq DESC, c.id
             \\LIMIT {d} OFFSET {d};
         ,
-            .{ pending_flags_sql, where.items, limit, offset },
+            .{ mailbox_route_sql, pending_flags_sql, where.items, limit, offset },
         );
         const results = try sqlite.queryPairJson(self.db_pool, self.io, arena, try self.dbPath(arena), count_sql, list_sql);
         const count_json = results[0];
@@ -549,7 +621,7 @@ pub const Store = struct {
 
         const mailbox_clause = if (mailbox_filter) |mb| blk: {
             const q = try sqlQuote(arena, mb);
-            break :blk try std.fmt.allocPrint(arena, "AND (c.id = {s} OR c.name = {s})", .{ q, q });
+            break :blk try std.fmt.allocPrint(arena, "AND (c.id = {s} OR (c.name = {s} AND NOT EXISTS (SELECT 1 FROM collections exact WHERE exact.id={s} AND exact.account=c.account AND exact.kind=c.kind)))", .{ q, q, q });
         } else "";
 
         const sql = try std.fmt.allocPrint(
@@ -557,7 +629,7 @@ pub const Store = struct {
             \\SELECT i.seq AS id,
             \\       c.id AS collection_id,
             \\       c.account AS account,
-            \\       c.name AS mailbox,
+            \\       {s} AS mailbox,
             \\       i.marks AS marks,
             \\       i.keywords AS keywords,
             \\       o.hash AS hash,
@@ -568,7 +640,7 @@ pub const Store = struct {
             \\WHERE c.kind = 'message/rfc822' AND i.seq = {d} AND i.deleted = 0 AND {s} AND {s} {s} {s}
             \\LIMIT 2;
         ,
-            .{ pending_flags_sql, seq, visible_collection_sql, visible_item_sql, account_clause, mailbox_clause },
+            .{ mailbox_route_sql, pending_flags_sql, seq, visible_collection_sql, visible_item_sql, account_clause, mailbox_clause },
         );
         const json = try self.queryJson(arena, sql);
         const rows = try std.json.parseFromSliceLeaky([]RawObjectRow, arena, json, .{
@@ -619,8 +691,11 @@ pub const Store = struct {
     }
 
     pub fn configValue(self: Store, arena: Allocator, files: account_config.Files, account: []const u8, table: []const u8, key: []const u8) !?[]const u8 {
-        // Later -c files override the base configuration.
-        for ([_]?[]const u8{ files.managed, files.base }) |path| {
+        const paths = files.paths();
+        var i = paths.len;
+        while (i != 0) {
+            i -= 1;
+            const path = paths[i];
             if (path) |value| {
                 const toml = Io.Dir.cwd().readFileAlloc(self.io, value, arena, .limited(account_config.max_config_bytes)) catch return StoreError.StoreConfigMismatch;
                 if (accountConfigValue(arena, toml, account, table, key)) |found| return found;
@@ -629,22 +704,34 @@ pub const Store = struct {
         return null;
     }
 
-    pub fn validateStoreConfig(self: Store, arena: Allocator, config: account_config.Files, account: []const u8, tool: []const u8) !void {
-        const is_neverest = mem.eql(u8, tool, "neverest");
-        const table = if (is_neverest) "store" else "pimdir";
-        const root = (try self.configValue(arena, config, account, table, "root")) orelse return StoreError.StoreConfigMismatch;
-        if (!is_neverest) {
-            const configured = (try self.configValue(arena, config, account, table, "account")) orelse return StoreError.StoreConfigMismatch;
-            if (!mem.eql(u8, configured, account)) return StoreError.StoreConfigMismatch;
-        }
-        const expanded = if (mem.startsWith(u8, root, "~/") and self.home_dir.len > 0)
-            try std.fmt.allocPrint(arena, "{s}/{s}", .{ self.home_dir, root[2..] })
-        else
-            root;
-        if (!std.fs.path.isAbsolute(expanded)) return StoreError.StoreConfigMismatch;
-        const actual = Io.Dir.cwd().realPathFileAlloc(self.io, expanded, arena) catch return StoreError.StoreConfigMismatch;
+    pub fn validateStoreConfig(self: Store, arena: Allocator, config: account_config.Files, account: []const u8, _: []const u8) !void {
+        const shared = try self.himalayaConfig(arena, config);
+        try self.validateSharedStore(arena, shared, account);
+    }
+
+    fn validateSharedStore(self: Store, arena: Allocator, config: native.Config, account: []const u8) !void {
+        const root = config.storeRoot(arena, account) catch return StoreError.StoreConfigMismatch;
+        const configured = config.storeAccount(arena, account) catch return StoreError.StoreConfigMismatch;
+        if (!mem.eql(u8, configured, account)) return StoreError.StoreConfigMismatch;
+        const actual = Io.Dir.cwd().realPathFileAlloc(self.io, root, arena) catch return StoreError.StoreConfigMismatch;
         const expected = Io.Dir.cwd().realPathFileAlloc(self.io, self.store_root, arena) catch return StoreError.StoreConfigMismatch;
         if (!mem.eql(u8, actual, expected)) return StoreError.StoreConfigMismatch;
+    }
+
+    pub fn checkAccount(self: Store, arena: Allocator, files: account_config.Files, account: []const u8) !void {
+        const config = try self.himalayaConfig(arena, files);
+        const root = config.storeRoot(arena, account) catch return StoreError.StoreConfigMismatch;
+        const configured = config.storeAccount(arena, account) catch return StoreError.StoreConfigMismatch;
+        if (!mem.eql(u8, configured, account)) return StoreError.StoreConfigMismatch;
+        // Connection checks can run before a new account's store exists.
+        if (!mem.eql(u8, root, self.store_root)) try self.validateSharedStore(arena, config, account);
+        _ = try network_timeout.run(usize, self.io, 90, native.checkAccount, .{ self.gpa, arena, self.io, config, account, self.sync_options });
+    }
+
+    pub fn declareAccount(self: Store, arena: Allocator, files: account_config.Files, account: []const u8) !void {
+        const config = try self.himalayaConfig(arena, files);
+        try self.validateSharedStore(arena, config, account);
+        _ = try network_timeout.run(usize, self.io, 90, native.declareAccount, .{ self.gpa, arena, self.io, config, account, self.sync_options });
     }
 
     pub fn sync(self: Store, arena: Allocator, account_name: ?[]const u8, mode: SyncMode) ![]u8 {
@@ -654,23 +741,20 @@ pub const Store = struct {
     /// Explicitly synchronize a configured account, including one that has
     /// only calendar or contact sources and has not been initialized yet.
     pub fn syncPimAccount(self: Store, arena: Allocator, account: []const u8) ![]u8 {
-        if (account.len == 0 or account[0] == '-') return StoreError.InvalidArg;
+        if (account.len == 0) return StoreError.InvalidArg;
         return self.syncInternal(arena, account, .full, true);
     }
 
     fn syncInternal(self: Store, arena: Allocator, account_name: ?[]const u8, mode: SyncMode, initialize: bool) ![]u8 {
         if (mode == .pull_only and (account_name == null or initialize)) return StoreError.InvalidArg;
-        if (self.sync_running) |running| {
-            if (running.swap(true, .acq_rel)) return StoreError.SyncInProgress;
-        }
-        defer if (self.sync_running) |running| running.store(false, .release);
-        if (self.write_mutex) |m| m.lockUncancelable(self.io);
+        try self.beginSync();
+        defer self.endSync();
+        if (self.write_mutex) |m| try m.lock(self.io);
         defer if (self.write_mutex) |m| m.unlock(self.io);
 
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.append(arena, self.neverest_bin);
-        try argv.append(arena, "--json");
-        const config = try self.configFiles(arena, "neverest");
+        const files = try self.configFiles(arena, "himalaya");
+        const config = try self.himalayaConfig(arena, files);
+        if (initialize) _ = try Io.Dir.cwd().createDirPathStatus(self.io, self.store_root, .fromMode(0o700));
         const accounts = if (account_name) |acc| blk: {
             const resolved = if (initialize) acc else try self.resolveAccount(arena, acc);
             break :blk try arena.dupe([]const u8, &.{resolved});
@@ -681,64 +765,49 @@ pub const Store = struct {
             break :blk names;
         };
         if (accounts.len == 0) return StoreError.AccountNotFound;
-        for (accounts) |account| {
-            try self.validateStoreConfig(arena, config, account, "neverest");
-            try argv.appendSlice(arena, &.{ "-a", account });
+        for (accounts) |account| try self.validateSharedStore(arena, config, account);
+        const outcomes = try arena.alloc(sync_result.NativeOutcome, accounts.len);
+        for (accounts, outcomes) |account, *outcome| {
+            outcome.* = .{ .account = account };
+            var scratch = std.heap.ArenaAllocator.init(self.gpa);
+            defer scratch.deinit();
+            outcome.report = network_timeout.run(native.imap.FullReport, self.io, 120, syncOne, .{ self, scratch.allocator(), config, account, mode }) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                else => {
+                    outcome.failure = @errorName(err);
+                    continue;
+                },
+            };
+            // Pull-only must never report unrelated pending local changes as
+            // a receiving failure. Manual runs report the actual outstanding
+            // conflicts and refusals in this account's durable store.
+            if (mode == .full) {
+                const quoted = try sqlQuote(scratch.allocator(), account);
+                const query = try std.fmt.allocPrint(scratch.allocator(), "SELECT " ++
+                    "(SELECT count(*) FROM queue q JOIN collections c ON c.id=q.collection WHERE c.account={s} AND q.error IS NOT NULL) AS parked," ++
+                    "(SELECT count(*) FROM bindings b JOIN collections c ON c.id=b.collection WHERE c.account={s} AND b.refusal IS NOT NULL) AS refused," ++
+                    "(SELECT count(*) FROM items i JOIN collections c ON c.id=i.collection WHERE c.account={s} AND (i.conflicted=1 OR EXISTS(SELECT 1 FROM bindings b WHERE b.item=i.id AND b.conflicted=1))) AS conflicts", .{ quoted, quoted, quoted });
+                const counts = try std.json.parseFromSliceLeaky([]sync_result.NativeOutstanding, scratch.allocator(), try self.queryJson(scratch.allocator(), query), .{});
+                outcome.outstanding = counts[0];
+            }
         }
-        try argv.append(arena, "sync");
-        if (initialize) try argv.append(arena, "--init");
-        switch (mode) {
-            // Full sync performs Neverest's automatic three-way merge.
-            // Unmergeable conflicts remain recorded by the engine.
-            .full => {},
-            .queue_only => try argv.append(arena, "--queue-only"),
-            .intents_only => try argv.append(arena, "--intents-only"),
-            .pull_only => {
-                // The patched Neverest skips the entire shared queue and all
-                // remote writes. Limit automatic receiving to the mail inbox,
-                // including the localized Graph collection configured by Cairn.
-                const account = accounts[0];
-                const inbox = try self.resolveInboxCollection(arena, account);
-                try argv.append(arena, "--pull-only");
-                // Neverest's CLI filters compare the source's wire IDs,
-                // while the store prefixes each ID with account and source.
-                var collection: []const u8 = "INBOX";
-                const prefix = try std.fmt.allocPrint(arena, "{s}/", .{account});
-                if (mem.startsWith(u8, inbox, prefix)) {
-                    const rest = inbox[prefix.len..];
-                    if (mem.findScalar(u8, rest, '/')) |separator| {
-                        if (separator > 0) {
-                            collection = rest[separator + 1 ..];
-                            try argv.appendSlice(arena, &.{ "--source", rest[0..separator] });
-                        }
-                    }
-                }
-                try argv.appendSlice(arena, &.{ "--include-collection", collection, "--download-order", "newest" });
-            },
-        }
+        return sync_result.encodeNative(arena, outcomes);
+    }
 
-        try config.appendArgs(arena, &argv);
-        const res = try std.process.run(arena, self.io, .{
-            .argv = argv.items,
-            .stdout_limit = .limited(max_sync_output),
-            .stderr_limit = .limited(1024 * 1024),
-            .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } },
-        });
-        const exit_code: u8 = switch (res.term) {
-            .exited => |c| c,
-            else => 255,
+    fn syncOne(self: Store, arena: Allocator, config: native.Config, account: []const u8, mode: SyncMode) !native.imap.FullReport {
+        return switch (mode) {
+            .full => native.sync(self.gpa, arena, self.io, config, account, self.sync_options),
+            .queue_only => .{ .queue = try native.queue.drainAccount(self.gpa, arena, self.io, config, account) },
+            .intents_only => .{ .send = try native.drainIntents(self.gpa, arena, self.io, config, account, self.sync_options) },
+            .pull_only => .{ .pull = try native.pullMail(self.gpa, arena, self.io, config, account, self.sync_options, true) },
         };
-        return @import("sync_result.zig").encode(arena, exit_code, res.stdout, res.stderr);
     }
 
     pub fn himalayaConfig(self: Store, arena: Allocator, files: account_config.Files) !himalaya.config.Config {
-        var paths: [2][]const u8 = undefined;
-        var count: usize = 0;
-        for (files.paths()) |path| if (path) |value| {
-            paths[count] = value;
-            count += 1;
-        };
-        return himalaya.config.Config.load(arena, self.io, paths[0..count], self.home_dir, self.xdg_config_home);
+        var paths: std.ArrayList([]const u8) = .empty;
+        for (files.paths()) |path| if (path) |value| try paths.append(arena, value);
+        if (paths.items.len == 0) return .{ .documents = &.{}, .home = self.home_dir };
+        return himalaya.config.Config.load(arena, self.io, paths.items, self.home_dir, self.xdg_config_home);
     }
 
     pub fn himalayaClient(self: Store, arena: Allocator, account: []const u8) !himalaya.Client {
@@ -753,16 +822,6 @@ pub const Store = struct {
         id: []const u8,
     };
 
-    fn resolveInboxCollection(self: Store, arena: Allocator, account: []const u8) ![]const u8 {
-        if (try self.hasCollectionRoles(arena)) {
-            const sql = try std.fmt.allocPrint(arena, "SELECT id FROM collections WHERE kind = 'message/rfc822' AND account = {s} AND role = 'inbox' LIMIT 1", .{try sqlQuote(arena, account)});
-            const json = try self.queryJson(arena, sql);
-            const rows = try std.json.parseFromSliceLeaky([]RawCollectionIdRow, arena, json, .{});
-            if (rows.len != 0) return rows[0].id;
-        }
-        return self.resolveCollectionId(arena, account, "INBOX");
-    }
-
     /// Resolves a logical mailbox name (e.g. `[Gmail]/All Mail`) to its pimdir `collections.id`
     /// (e.g. `gmail/imap/[Gmail]/All Mail`), which `himalaya` requires.
     /// Falls back to `mailbox` verbatim if no row matches (so role aliases still work).
@@ -773,16 +832,27 @@ pub const Store = struct {
             arena,
             \\SELECT id FROM collections
             \\WHERE kind = 'message/rfc822' AND account = {s} AND (id = {s} OR name = {s})
-            \\LIMIT 1;
+            \\ORDER BY CASE WHEN id = {s} THEN 0 ELSE 1 END, id LIMIT 2;
         ,
-            .{ q_acc, q_mb, q_mb },
+            .{ q_acc, q_mb, q_mb, q_mb },
         );
         const json = try self.queryJson(arena, sql);
         const rows = try std.json.parseFromSliceLeaky([]RawCollectionIdRow, arena, json, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
         });
-        if (rows.len > 0) return rows[0].id;
+        if (rows.len > 0 and mem.eql(u8, rows[0].id, mailbox)) return rows[0].id;
+        if (rows.len > 1) {
+            const files = try self.configFiles(arena, "himalaya");
+            const role = try std.ascii.allocLowerString(arena, mailbox);
+            if (try self.configValue(arena, files, account, "mailbox.alias", role)) |alias| {
+                const match_sql = try std.fmt.allocPrint(arena, "SELECT id FROM collections WHERE account={s} AND kind='message/rfc822' AND id={s}", .{ q_acc, try sqlQuote(arena, alias) });
+                const matches = try std.json.parseFromSliceLeaky([]RawCollectionIdRow, arena, try self.queryJson(arena, match_sql), .{});
+                if (matches.len == 1) return matches[0].id;
+            }
+            return StoreError.AmbiguousMailbox;
+        }
+        if (rows.len == 1) return rows[0].id;
         // Standard roles are also valid destinations when a provider gives
         // its folders localized display names.
         const role = try std.ascii.allocLowerString(arena, mailbox);
@@ -809,6 +879,8 @@ pub const Store = struct {
             \\JOIN collections c ON c.id = i.collection AND c.account = sc.account
             \\WHERE src.collection = {s} AND src.seq = {d} AND src.deleted = 0
             \\  AND sc.account = {s} AND sc.kind = 'message/rfc822' AND c.kind = sc.kind
+            \\  AND (instr(substr(sc.id,length(sc.account)+2),'/')=0 OR instr(substr(c.id,length(c.account)+2),'/')=0
+            \\       OR substr(sc.id,1,length(sc.account)+1+instr(substr(sc.id,length(sc.account)+2),'/')) = substr(c.id,1,length(c.account)+1+instr(substr(c.id,length(c.account)+2),'/')))
             \\  AND src.link_id IS NOT NULL AND src.link_id != ''
             \\  AND (src.object IS NULL OR i.object IS NULL OR src.object = i.object)
             \\  AND i.deleted = 0 AND {s}
@@ -845,7 +917,7 @@ pub const Store = struct {
         add_flags: []const []const u8,
         remove_flags: []const []const u8,
     ) ![]u8 {
-        if (self.write_mutex) |m| m.lockUncancelable(self.io);
+        if (self.write_mutex) |m| try m.lock(self.io);
         defer if (self.write_mutex) |m| m.unlock(self.io);
 
         const account = try self.resolveAccount(arena, account_name);
@@ -909,17 +981,16 @@ pub const Store = struct {
         to_mailbox: []const u8,
         id: u64,
     ) ![]u8 {
-        if (self.write_mutex) |m| m.lockUncancelable(self.io);
+        if (self.write_mutex) |m| try m.lock(self.io);
         defer if (self.write_mutex) |m| m.unlock(self.io);
 
         const account = try self.resolveAccount(arena, account_name);
         try validateSafeArg(from_mailbox);
         try validateSafeArg(to_mailbox);
         const from_id = try self.resolveCollectionId(arena, account, from_mailbox);
-        const to_id = try self.resolveCollectionId(arena, account, to_mailbox);
         const seq = std.math.cast(i64, id) orelse return StoreError.InvalidArg;
         const client = try self.himalayaClient(arena, account);
-        const result = client.refile(arena, from_id, to_id, &.{seq}, false) catch |err| return mapHimalayaError(err);
+        const result = client.refile(arena, from_id, to_mailbox, &.{seq}, false) catch |err| return mapHimalayaError(err);
         if (result.errors.len != 0) return StoreError.HimalayaFailed;
         return std.json.Stringify.valueAlloc(arena, result, .{});
     }
@@ -931,7 +1002,7 @@ pub const Store = struct {
         mailbox: []const u8,
         id: u64,
     ) ![]u8 {
-        if (self.write_mutex) |m| m.lockUncancelable(self.io);
+        if (self.write_mutex) |m| try m.lock(self.io);
         defer if (self.write_mutex) |m| m.unlock(self.io);
 
         const account = try self.resolveAccount(arena, account_name);
@@ -1078,7 +1149,10 @@ pub const Store = struct {
         ,
             .{q_acc},
         );
-        const json = self.queryJson(arena, sql) catch return arr;
+        const json = self.queryJson(arena, sql) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return arr,
+        };
         const rows = std.json.parseFromSliceLeaky([]UnpushedRow, arena, json, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
@@ -1134,7 +1208,10 @@ pub const Store = struct {
         ,
             .{q_acc},
         );
-        const det_json = self.queryJson(arena, sql) catch return raw;
+        const det_json = self.queryJson(arena, sql) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return raw,
+        };
         const det_rows = std.json.parseFromSliceLeaky([]QueueDetailRow, arena, det_json, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
@@ -1186,16 +1263,17 @@ pub const Store = struct {
 
     pub fn resolveDraftsCollectionId(self: Store, arena: Allocator, account: []const u8) ![]const u8 {
         const q_acc = try sqlQuote(arena, account);
+        const role = if (try self.hasCollectionRoles(arena)) "role = 'drafts'" else "0";
         const sql = try std.fmt.allocPrint(
             arena,
             \\SELECT id FROM collections
             \\WHERE kind = 'message/rfc822'
             \\  AND account = {s}
-            \\  AND (lower(name) = 'drafts' OR lower(name) LIKE '%/drafts')
-            \\ORDER BY CASE WHEN lower(name) = 'drafts' THEN 0 ELSE 1 END
+            \\  AND ({s} OR lower(name) = 'drafts' OR lower(name) LIKE '%/drafts')
+            \\ORDER BY CASE WHEN {s} THEN 0 WHEN lower(name) = 'drafts' THEN 1 ELSE 2 END
             \\LIMIT 1;
         ,
-            .{q_acc},
+            .{ q_acc, role, role },
         );
         const json = try self.queryJson(arena, sql);
         const rows = try std.json.parseFromSliceLeaky([]RawCollectionIdRow, arena, json, .{
@@ -1207,7 +1285,7 @@ pub const Store = struct {
     }
 
     pub fn cancelQueue(self: Store, arena: Allocator, account_name: ?[]const u8, row: []const u8) ![]u8 {
-        if (self.write_mutex) |m| m.lockUncancelable(self.io);
+        if (self.write_mutex) |m| try m.lock(self.io);
         defer if (self.write_mutex) |m| m.unlock(self.io);
 
         const account = try self.resolveAccount(arena, account_name);
@@ -1230,7 +1308,11 @@ pub const Store = struct {
 
     pub fn readFromHeader(self: Store, arena: Allocator, home: []const u8, account: []const u8) ![]u8 {
         const files = account_config.locate(arena, self.io, home, self.xdg_config_home, "himalaya") catch return StoreError.SendConfigMissing;
-        for ([_]?[]const u8{ files.managed, files.base }) |path| {
+        const paths = files.paths();
+        var i = paths.len;
+        while (i != 0) {
+            i -= 1;
+            const path = paths[i];
             if (path) |value| {
                 const toml = Io.Dir.cwd().readFileAlloc(self.io, value, arena, .limited(account_config.max_config_bytes)) catch return StoreError.SendConfigMissing;
                 if (parseFromFromToml(arena, toml, account)) |sender| return sender;
@@ -1248,7 +1330,7 @@ pub const Store = struct {
         account_name: ?[]const u8,
         req: SendEmailRequest,
     ) ![]u8 {
-        if (self.write_mutex) |m| m.lockUncancelable(self.io);
+        if (self.write_mutex) |m| try m.lock(self.io);
         defer if (self.write_mutex) |m| m.unlock(self.io);
 
         const account = try self.resolveAccount(arena, account_name);
@@ -1267,7 +1349,7 @@ pub const Store = struct {
         account_name: ?[]const u8,
         req: SendEmailRequest,
     ) ![]u8 {
-        if (self.write_mutex) |m| m.lockUncancelable(self.io);
+        if (self.write_mutex) |m| try m.lock(self.io);
         defer if (self.write_mutex) |m| m.unlock(self.io);
 
         const account = try self.resolveAccount(arena, account_name);
@@ -1275,7 +1357,19 @@ pub const Store = struct {
         const from = try self.readFromHeader(arena, home, account);
         const client = try self.himalayaClient(arena, account);
         const raw_msg = try buildRfc5322Draft(arena, from, req);
-        const result = client.add(arena, drafts_col, &.{"draft"}, raw_msg) catch |err| return mapHimalayaError(err);
+        const config = try self.himalayaConfig(arena, try self.configFiles(arena, "himalaya"));
+        const resolved = try client.resolveMailbox(arena, drafts_col);
+        const native_store = try native.Store.fromConfig(config, arena, self.io, account);
+        const db = try native_store.open(arena, false);
+        defer db.close();
+        const sources = try db.prepare("SELECT source FROM sources WHERE collection=?1", &.{.{ .text = resolved }});
+        defer sources.close();
+        var gmail_draft = false;
+        while (try sources.next()) {
+            if (native_store.isGmailSource(try sources.text(arena, 0))) gmail_draft = true;
+        }
+        const draft_flags: []const []const u8 = if (gmail_draft) &.{} else &.{"draft"};
+        const result = client.add(arena, resolved, draft_flags, raw_msg) catch |err| return mapHimalayaError(err);
         return std.json.Stringify.valueAlloc(arena, result, .{});
     }
 };
@@ -1284,6 +1378,7 @@ fn mapHimalayaError(err: anyerror) anyerror {
     return switch (err) {
         error.StoreBusy => StoreError.SyncInProgress,
         error.InvalidConfig, error.StoreVersion, error.ExposedStore => StoreError.StoreConfigMismatch,
+        error.AmbiguousMailbox => StoreError.AmbiguousMailbox,
         error.InvalidId, error.InvalidQueueHandle, error.InvalidFlag, error.InvalidAddress, error.MissingRecipient, error.MissingSender => StoreError.InvalidArg,
         else => err,
     };
@@ -1669,4 +1764,38 @@ test "Gmail Important mailbox is hidden across accounts, mailboxes, listEmails, 
     try std.testing.expectEqual(@as(?EmailResponse, null), try store.getEmail(arena, "gmail", null, 2));
     try std.testing.expectEqual(@as(?EmailResponse, null), try store.getEmail(arena, "gmail", null, 3));
     try std.testing.expectError(StoreError.BodyNotHydrated, store.getEmail(arena, "icloud", null, 4));
+}
+
+test "canceling a sync waiting for the write mutex releases the sync gate" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var gate: SyncGate = .{};
+    var write_mutex: Io.Mutex = .init;
+    const store: Store = .{
+        .io = io,
+        .store_root = root,
+        .sync_gate = &gate,
+        .write_mutex = &write_mutex,
+    };
+    try write_mutex.lock(io);
+    defer write_mutex.unlock(io);
+
+    var task = try Io.concurrent(io, Store.sync, .{ store, arena, "fake-account", .full });
+    defer _ = task.cancel(io) catch {};
+    const start = Io.Timestamp.now(io, .awake);
+    while (!gate.isRunning()) {
+        try std.testing.expect(start.untilNow(io, .awake).toMilliseconds() < 1000);
+        try Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+
+    try std.testing.expectError(error.Canceled, task.cancel(io));
+    try std.testing.expect(!gate.isRunning());
+    try gate.acquire();
+    gate.release(io);
 }

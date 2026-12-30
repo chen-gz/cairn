@@ -43,6 +43,7 @@ pub const Account = struct {
     app_password_keyring: ?Keyring = null,
     oauth: bool = false,
     oauth_token_command: ?[]const u8 = null,
+    outlook_imap_token_command: ?[]const u8 = null,
     outlook_folders: ?OutlookFolders = null,
     sync_contacts: bool = false,
     sync_calendar: bool = false,

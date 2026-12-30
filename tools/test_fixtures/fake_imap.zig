@@ -7,11 +7,15 @@ pub const Server = struct {
     io: Io,
     listener: Io.net.Server,
     messages: std.atomic.Value(u32) = .init(1),
+    connections: std.atomic.Value(u32) = .init(0),
     idling: std.atomic.Value(u32) = .init(0),
     idle_rounds: std.atomic.Value(u32) = .init(0),
     disconnect_generation: std.atomic.Value(u32) = .init(0),
     disconnected: std.atomic.Value(u32) = .init(0),
     writes: std.atomic.Value(u32) = .init(0),
+    oauth_token: ?[]const u8 = null,
+    authentications: std.atomic.Value(u32) = .init(0),
+    polls: std.atomic.Value(u32) = .init(0),
 
     pub fn init(io: Io) !Server {
         return .{ .io = io, .listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{}) };
@@ -44,6 +48,7 @@ pub const Server = struct {
                     return;
                 },
             };
+            _ = self.connections.fetchAdd(1, .release);
             connections.concurrent(self.io, serveConnection, .{ self, stream }) catch {
                 stream.close(self.io);
                 return;
@@ -67,11 +72,12 @@ pub const Server = struct {
         var output = stream.writer(self.io, &write_buffer);
         const r = &input.interface;
         const w = &output.interface;
-        const capabilities = "IMAP4rev1 UIDPLUS MOVE IDLE";
-        // The transport is loopback-only. Neither the watcher nor the real
-        // sync engine needs a credential to access this synthetic mailbox.
-        try w.print("* PREAUTH [CAPABILITY {s}] fake\r\n", .{capabilities});
+        const capabilities = if (self.oauth_token != null) "IMAP4rev1 UIDPLUS MOVE IDLE AUTH=XOAUTH2 SASL-IR" else "IMAP4rev1 UIDPLUS MOVE IDLE";
+        // The Outlook watcher must authenticate with its distinct IMAP token.
+        // Other loopback-only fixtures use synthetic preauthenticated mailboxes.
+        try w.print("* {s} [CAPABILITY {s}] fake\r\n", .{ if (self.oauth_token != null) "OK" else "PREAUTH", capabilities });
         try w.flush();
+        var authenticated = self.oauth_token == null;
         while (true) {
             const line = mem.trimEnd(u8, (try r.takeDelimiter('\n')) orelse return, "\r");
             const separator = mem.findScalar(u8, line, ' ') orelse return error.InvalidFakeCommand;
@@ -83,11 +89,26 @@ pub const Server = struct {
             const count = self.messages.load(.acquire);
             if (starts(command, "CAPABILITY")) {
                 try w.print("* CAPABILITY {s}\r\n", .{capabilities});
+            } else if (starts(command, "AUTHENTICATE XOAUTH2 ")) {
+                const token = self.oauth_token orelse return error.UnexpectedAuthentication;
+                const encoded = command["AUTHENTICATE XOAUTH2 ".len..];
+                const decoder = std.base64.standard.Decoder;
+                var decoded: [512]u8 = undefined;
+                const length = try decoder.calcSizeForSlice(encoded);
+                if (length > decoded.len) return error.InvalidAuthentication;
+                try decoder.decode(decoded[0..length], encoded);
+                var expected: [512]u8 = undefined;
+                if (!mem.eql(u8, decoded[0..length], try std.fmt.bufPrint(&expected, "user=fixture@example.invalid\x01auth=Bearer {s}\x01\x01", .{token}))) return error.InvalidAuthentication;
+                authenticated = true;
+                _ = self.authentications.fetchAdd(1, .release);
+            } else if (!authenticated) {
+                return error.AuthenticationRequired;
             } else if (starts(command, "LIST") or starts(command, "LSUB")) {
                 try w.writeAll("* LIST () \"/\" INBOX\r\n");
             } else if (starts(command, "SELECT") or starts(command, "EXAMINE")) {
                 try w.print("* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)\r\n* {d} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1] fake\r\n* OK [UIDNEXT {d}] fake\r\n", .{ count, count + 1 });
             } else if (starts(command, "STATUS")) {
+                _ = self.polls.fetchAdd(1, .release);
                 try w.print("* STATUS INBOX (MESSAGES {d} UIDNEXT {d} UIDVALIDITY 1 UNSEEN {d})\r\n", .{ count, count + 1, count });
             } else if (starts(command, "UID SEARCH")) {
                 try w.writeAll("* SEARCH");
@@ -98,6 +119,7 @@ pub const Server = struct {
             } else if (starts(command, "IDLE")) {
                 try self.idle(stream, r, w, count);
             } else if (starts(command, "NOOP")) {
+                _ = self.polls.fetchAdd(1, .release);
                 try w.print("* {d} EXISTS\r\n", .{count});
             } else if (starts(command, "LOGOUT")) {
                 try w.print("* BYE fake\r\n{s} OK done\r\n", .{tag});

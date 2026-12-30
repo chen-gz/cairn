@@ -1,4 +1,4 @@
-//! Read-only IMAP mailbox monitoring, with TLS, SASL and IDLE/NOOP polling.
+//! Read-only IMAP mailbox monitoring, with TLS, SASL and IDLE.
 const std = @import("std");
 const config = @import("config.zig");
 const events = @import("event.zig");
@@ -36,7 +36,7 @@ pub const Endpoint = struct {
     }
 };
 
-fn isLoopback(host: []const u8) bool {
+pub fn isLoopback(host: []const u8) bool {
     const address = Io.net.IpAddress.parse(host, 0) catch return std.ascii.eqlIgnoreCase(host, "localhost");
     return switch (address) {
         .ip4 => |ip| ip.bytes[0] == 127,
@@ -74,7 +74,8 @@ fn connectTimed(io: Io, endpoint: Endpoint) !Io.net.Stream {
     };
 }
 
-const Connection = struct {
+/// Cancellable line-oriented TLS transport shared by IMAP and SMTP.
+pub const Connection = struct {
     io: Io,
     arena: Allocator,
     stream: Io.net.Stream,
@@ -84,7 +85,7 @@ const Connection = struct {
     ca_lock: Io.RwLock = .init,
     tls: ?Tls = null,
 
-    fn open(arena: Allocator, io: Io, endpoint: Endpoint) !*Connection {
+    pub fn open(arena: Allocator, io: Io, endpoint: Endpoint) !*Connection {
         const stream = try connectTimed(io, endpoint);
         errdefer stream.close(io);
         const result = try arena.create(Connection);
@@ -98,7 +99,7 @@ const Connection = struct {
         return result;
     }
 
-    fn close(self: *Connection) void {
+    pub fn close(self: *Connection) void {
         self.stream.close(self.io);
         self.ca.deinit(self.arena);
     }
@@ -110,16 +111,27 @@ const Connection = struct {
     }
 
     fn upgrade(self: *Connection, host: []const u8, extra_ca: ?[]const u8) !void {
-        // A plaintext server must not smuggle bytes across STARTTLS.
-        if (self.stream_reader.interface.bufferedLen() != 0) return error.UnexpectedStartTlsData;
         const now = Io.Clock.real.now(self.io);
         try self.ca.rescan(self.arena, self.io, now);
         if (extra_ca) |path| try self.ca.addCertsFromFilePathAbsolute(self.arena, self.io, now, path);
+        try attachTls(self, host, .{ .gpa = self.arena, .lock = &self.ca_lock, .bundle = &self.ca }, now);
+    }
+
+    pub const CertificateBundle = struct {
+        gpa: Allocator,
+        lock: *Io.RwLock,
+        bundle: *std.crypto.Certificate.Bundle,
+    };
+
+    fn attachTls(self: *Connection, host: []const u8, ca: CertificateBundle, now: Io.Timestamp) !void {
+        // A plaintext server or CONNECT proxy must not smuggle bytes across
+        // the boundary before the authenticated TLS handshake.
+        if (self.tls != null or self.stream_reader.interface.bufferedLen() != 0) return error.UnexpectedStartTlsData;
         var entropy: [Tls.Options.entropy_len]u8 = undefined;
         try self.io.randomSecure(&entropy);
         self.tls = Tls.init(&self.stream_reader.interface, &self.stream_writer.interface, .{
             .host = .{ .explicit = host },
-            .ca = .{ .bundle = .{ .gpa = self.arena, .io = self.io, .lock = &self.ca_lock, .bundle = &self.ca } },
+            .ca = .{ .bundle = .{ .gpa = ca.gpa, .io = self.io, .lock = ca.lock, .bundle = ca.bundle } },
             .read_buffer = try self.arena.alloc(u8, max_line_bytes + Tls.min_buffer_len),
             .write_buffer = try self.arena.alloc(u8, Tls.min_buffer_len),
             .entropy = &entropy,
@@ -127,7 +139,15 @@ const Connection = struct {
         }) catch |err| return self.transportError(err);
     }
 
-    fn reader(self: *Connection) *Io.Reader {
+    pub fn startTls(self: *Connection, host: []const u8, extra_ca: ?[]const u8) !void {
+        try timeout.run(void, self.io, io_timeout_seconds, upgrade, .{ self, host, extra_ca });
+    }
+
+    pub fn startTlsWithBundle(self: *Connection, host: []const u8, ca: CertificateBundle) !void {
+        try timeout.run(void, self.io, io_timeout_seconds, attachTls, .{ self, host, ca, Io.Clock.real.now(self.io) });
+    }
+
+    pub fn reader(self: *Connection) *Io.Reader {
         return if (self.tls) |*session| &session.reader else &self.stream_reader.interface;
     }
 
@@ -140,33 +160,50 @@ const Connection = struct {
         return mem.trimEnd(u8, line orelse return error.ImapDisconnected, "\r");
     }
 
-    fn readTimed(self: *Connection) ![]const u8 {
+    pub fn readTimed(self: *Connection) ![]const u8 {
         return timeout.run([]const u8, self.io, io_timeout_seconds, readLine, .{self});
     }
 
-    fn send(self: *Connection, bytes: []const u8) !void {
+    pub fn send(self: *Connection, bytes: []const u8) !void {
         self.writer().writeAll(bytes) catch |err| return self.transportError(err);
         self.writer().flush() catch |err| return self.transportError(err);
         self.stream_writer.interface.flush() catch |err| return self.transportError(err);
     }
 
-    fn sendTimed(self: *Connection, bytes: []const u8) !void {
+    pub fn sendTimed(self: *Connection, bytes: []const u8) !void {
         try timeout.run(void, self.io, io_timeout_seconds, send, .{ self, bytes });
     }
 
-    fn readable(self: *Connection, milliseconds: i32) !bool {
-        try Io.checkCancel(self.io);
-        if (self.reader().bufferedLen() != 0 or self.stream_reader.interface.bufferedLen() != 0) return true;
-        var descriptors = [_]std.posix.pollfd{.{
-            .fd = self.stream.socket.handle,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready = try std.posix.poll(&descriptors, milliseconds);
-        try Io.checkCancel(self.io);
-        if (ready == 0) return false;
-        if ((descriptors[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) return error.ImapDisconnected;
-        return true;
+    /// Block on an IMAP line until the IDLE renewal deadline. If the timer
+    /// wins, join the canceled reader before sending DONE on the connection.
+    /// A line that completed concurrently with the timer is still delivered.
+    fn readUntil(self: *Connection, deadline: Io.Clock.Timestamp) !?[]const u8 {
+        const Completion = union(enum) { line: anyerror![]const u8, timer: Io.Cancelable!void };
+        var buffer: [2]Completion = undefined;
+        var select = Io.Select(Completion).init(self.io, &buffer);
+        defer select.cancelDiscard();
+        try select.concurrent(.line, readLine, .{self});
+        try select.concurrent(.timer, Io.Clock.Timestamp.wait, .{ deadline, self.io });
+        switch (try select.await()) {
+            .line => |result| return try result,
+            .timer => |timer| {
+                try timer;
+                if (select.cancel()) |remaining| switch (remaining) {
+                    .line => |result| return result catch |err| switch (err) {
+                        error.Canceled => {
+                            // A canceled stream read leaves buffered bytes
+                            // intact. Clear its diagnostic before continuing.
+                            self.stream_reader.err = null;
+                            try Io.checkCancel(self.io);
+                            return null;
+                        },
+                        else => return err,
+                    },
+                    .timer => unreachable,
+                };
+                return null;
+            },
+        }
     }
 };
 
@@ -177,17 +214,19 @@ const Capabilities = struct {
     sasl_ir: bool = false,
     starttls: bool = false,
     login_disabled: bool = false,
+    uidplus: bool = false,
 
     fn update(self: *Capabilities, line: []const u8) void {
         if (!startsIgnoreCase(line, "* CAPABILITY ")) return;
         var words = mem.tokenizeScalar(u8, line["* CAPABILITY ".len..], ' ');
         while (words.next()) |word| {
-            if (std.ascii.eqlIgnoreCase(word, "IDLE")) self.idle = true;
+            if (std.ascii.eqlIgnoreCase(word, "IDLE") or std.ascii.eqlIgnoreCase(word, "IMAP4rev2")) self.idle = true;
             if (std.ascii.eqlIgnoreCase(word, "AUTH=PLAIN")) self.plain = true;
             if (std.ascii.eqlIgnoreCase(word, "AUTH=XOAUTH2")) self.xoauth2 = true;
             if (std.ascii.eqlIgnoreCase(word, "SASL-IR")) self.sasl_ir = true;
             if (std.ascii.eqlIgnoreCase(word, "STARTTLS")) self.starttls = true;
             if (std.ascii.eqlIgnoreCase(word, "LOGINDISABLED")) self.login_disabled = true;
+            if (std.ascii.eqlIgnoreCase(word, "UIDPLUS") or std.ascii.eqlIgnoreCase(word, "IMAP4rev2")) self.uidplus = true;
         }
     }
 };
@@ -254,23 +293,102 @@ const Observed = struct {
     }
 };
 
-const Session = struct {
+/// Authenticated IMAP transport shared with the synchronization owner.
+pub const Session = struct {
     connection: *Connection,
-    listener: events.Listener,
+    listener: ?events.Listener,
     account: []const u8,
     config: config.Imap,
     caps: Capabilities = .{},
     observed: Observed = .{},
-    selected: bool = false,
+    watching: bool = false,
     next_tag: u32 = 0,
 
+    pub fn open(arena: Allocator, io: Io, name: []const u8, settings: config.Imap, listener: ?events.Listener, extra_ca: ?[]const u8) !Session {
+        const endpoint = try Endpoint.parse(arena, settings.server, settings.starttls);
+        const connection = try Connection.open(arena, io, endpoint);
+        errdefer connection.close();
+        if (endpoint.transport == .tls) try connection.startTls(endpoint.host, extra_ca);
+        var session: Session = .{ .connection = connection, .listener = listener, .account = name, .config = settings };
+        const greeting = try connection.readTimed();
+        const preauthenticated = startsIgnoreCase(greeting, "* PREAUTH");
+        if (!preauthenticated and !startsIgnoreCase(greeting, "* OK")) return error.ImapInvalidGreeting;
+        try session.command("CAPABILITY");
+        if (endpoint.transport == .starttls) {
+            if (preauthenticated or !session.caps.starttls) return error.ImapStartTlsUnavailable;
+            try session.command("STARTTLS");
+            try connection.startTls(endpoint.host, extra_ca);
+            session.caps = .{};
+            try session.command("CAPABILITY");
+        }
+        if (!preauthenticated) {
+            const credential = try settings.credential.resolve(arena, io);
+            try session.authenticate(credential);
+            session.caps = .{};
+            try session.command("CAPABILITY");
+        }
+        return session;
+    }
+
+    pub fn close(self: *Session) void {
+        self.connection.close();
+    }
+
+    pub fn beginCommand(self: *Session, buffer: []u8, value: []const u8) ![]const u8 {
+        const command_tag = try self.tag(buffer);
+        try self.writeCommand(command_tag, value);
+        return command_tag;
+    }
+
+    pub fn supportsUidPlus(self: *const Session) bool {
+        return self.caps.uidplus;
+    }
+
+    pub const Reply = union(enum) { data: []const u8, complete: []const u8 };
+
+    /// Retain the tagged OK response for UIDPLUS response codes.
+    pub fn readReply(self: *Session, command_tag: []const u8) !Reply {
+        const line = try self.connection.readTimed();
+        if (tagged(line, command_tag)) |ok| {
+            if (!ok) return if (rejected(line, command_tag)) error.ImapCommandRejected else error.ImapInvalidResponse;
+            return .{ .complete = line };
+        }
+        try self.observe(line);
+        return .{ .data = line };
+    }
+
+    /// Returns an untagged response, or null on successful command completion.
+    /// A caller encountering a literal marker consumes its exact octets first.
+    pub fn readResponse(self: *Session, command_tag: []const u8) !?[]const u8 {
+        return switch (try self.readReply(command_tag)) {
+            .data => |line| line,
+            .complete => null,
+        };
+    }
+
+    /// Send the body of a synchronizing literal only after the server accepts
+    /// its declared length. The caller owns the tagged completion response.
+    pub fn writeLiteral(self: *Session, command_tag: []const u8, buffer: []const u8) !void {
+        try self.continuation(command_tag);
+        try self.connection.sendTimed(buffer);
+        try self.connection.sendTimed("\r\n");
+    }
+
+    fn readExact(self: *Session, buffer: []u8) !void {
+        self.connection.reader().readSliceAll(buffer) catch |err| return self.connection.transportError(err);
+    }
+
+    pub fn readLiteral(self: *Session, buffer: []u8) !void {
+        try timeout.run(void, self.connection.io, io_timeout_seconds, readExact, .{ self, buffer });
+    }
+
     fn emit(self: *Session, kind: events.Kind) !void {
-        try self.listener.emit(.{
+        const listener = self.listener orelse return;
+        try listener.emit(.{
             .account = self.account,
             .backend = .imap,
             .mailbox = self.config.mailbox,
             .kind = kind,
-            .method = if (self.caps.idle and !self.config.poll_only) .idle else .poll,
         });
     }
 
@@ -292,7 +410,7 @@ const Session = struct {
     fn observe(self: *Session, line: []const u8) !void {
         if (startsIgnoreCase(line, "* BYE")) return error.ImapDisconnected;
         self.caps.update(line);
-        if (self.observed.update(line) and self.selected) try self.emit(.mail_arrived);
+        if (self.observed.update(line) and self.watching) try self.emit(.mail_arrived);
     }
 
     fn tagged(line: []const u8, command_tag: []const u8) ?bool {
@@ -300,6 +418,12 @@ const Session = struct {
         const status = line[command_tag.len + 1 ..];
         const token = status[0 .. mem.findScalar(u8, status, ' ') orelse status.len];
         return std.ascii.eqlIgnoreCase(token, "OK");
+    }
+
+    fn rejected(line: []const u8, command_tag: []const u8) bool {
+        const status = line[command_tag.len + 1 ..];
+        const token = status[0 .. mem.findScalar(u8, status, ' ') orelse status.len];
+        return std.ascii.eqlIgnoreCase(token, "NO") or std.ascii.eqlIgnoreCase(token, "BAD");
     }
 
     fn waitTagged(self: *Session, command_tag: []const u8) !void {
@@ -318,13 +442,13 @@ const Session = struct {
         for (0..4096) |_| {
             const line = try self.connection.readTimed();
             if (mem.startsWith(u8, line, "+")) return;
-            if (tagged(line, command_tag) != null) return error.ImapCommandRejected;
+            if (tagged(line, command_tag) != null) return if (rejected(line, command_tag)) error.ImapCommandRejected else error.ImapInvalidResponse;
             try self.observe(line);
         }
         return error.ImapResponseTooLong;
     }
 
-    fn command(self: *Session, value: []const u8) !void {
+    pub fn command(self: *Session, value: []const u8) !void {
         var buffer: [24]u8 = undefined;
         const command_tag = try self.tag(&buffer);
         try self.writeCommand(command_tag, value);
@@ -395,19 +519,20 @@ const Session = struct {
         var buffer: [24]u8 = undefined;
         const command_tag = try self.tag(&buffer);
         try self.writeCommand(command_tag, "IDLE");
-        try self.continuation(command_tag);
+        self.continuation(command_tag) catch |err| switch (err) {
+            error.ImapCommandRejected => return error.ImapIdleUnavailable,
+            else => return err,
+        };
+        if (!self.watching) {
+            self.watching = true;
+            try self.emit(.session_opened);
+        }
         const io = self.connection.io;
-        const started = Io.Clock.awake.now(io).toSeconds();
-        while (Io.Clock.awake.now(io).toSeconds() - started < self.config.idle_seconds) {
-            if (!try self.connection.readable(1000)) continue;
-            // TLS can contain a session ticket without any IMAP plaintext.
-            // Bound a read by the remaining IDLE session, rather than the
-            // shorter command deadline, when no application line follows.
-            const elapsed = Io.Clock.awake.now(io).toSeconds() - started;
-            const remaining: u32 = @intCast(@max(1, @as(i64, self.config.idle_seconds) - elapsed));
-            const line = try timeout.run([]const u8, io, remaining, Connection.readLine, .{self.connection});
+        const deadline = Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromSeconds(self.config.idle_seconds), .clock = .awake });
+        while (Io.Clock.awake.now(io).nanoseconds < deadline.raw.nanoseconds) {
+            const line = (try self.connection.readUntil(deadline)) orelse break;
             if (tagged(line, command_tag)) |ok| {
-                if (!ok) return error.ImapCommandRejected;
+                if (!ok) return error.ImapIdleUnavailable;
                 return;
             }
             try self.observe(line);
@@ -418,7 +543,7 @@ const Session = struct {
     }
 };
 
-fn quote(arena: Allocator, value: []const u8) ![]u8 {
+pub fn quote(arena: Allocator, value: []const u8) ![]u8 {
     if (mem.findAny(u8, value, "\r\n\x00") != null) return error.InvalidImapArgument;
     var result: std.ArrayList(u8) = .empty;
     try result.append(arena, '"');
@@ -436,47 +561,14 @@ pub fn watchSession(arena: Allocator, io: Io, name: []const u8, settings: config
 }
 
 fn watchSessionWithCa(arena: Allocator, io: Io, name: []const u8, settings: config.Imap, listener: events.Listener, extra_ca: ?[]const u8) !void {
-    const endpoint = try Endpoint.parse(arena, settings.server, settings.starttls);
-    const connection = try Connection.open(arena, io, endpoint);
-    defer connection.close();
-    if (endpoint.transport == .tls) try timeout.run(void, io, io_timeout_seconds, Connection.upgrade, .{ connection, endpoint.host, extra_ca });
-    var session: Session = .{ .connection = connection, .listener = listener, .account = name, .config = settings };
-    const greeting = try connection.readTimed();
-    const preauthenticated = startsIgnoreCase(greeting, "* PREAUTH");
-    if (!preauthenticated and !startsIgnoreCase(greeting, "* OK")) return error.ImapInvalidGreeting;
-    try session.command("CAPABILITY");
-    if (endpoint.transport == .starttls) {
-        if (preauthenticated or !session.caps.starttls) return error.ImapStartTlsUnavailable;
-        try session.command("STARTTLS");
-        try timeout.run(void, io, io_timeout_seconds, Connection.upgrade, .{ connection, endpoint.host, extra_ca });
-        session.caps = .{};
-        try session.command("CAPABILITY");
-    }
-    if (!preauthenticated) {
-        const credential = try settings.credential.resolve(arena, io);
-        try session.authenticate(credential);
-        session.caps = .{};
-        try session.command("CAPABILITY");
-    }
+    var session = try Session.open(arena, io, name, settings, listener, extra_ca);
+    defer session.close();
+    if (!session.caps.idle) return error.ImapIdleUnavailable;
     const mailbox = try quote(arena, settings.mailbox);
     // EXAMINE selects a read-only mailbox and never changes message flags.
     try session.command(try std.fmt.allocPrint(arena, "EXAMINE {s}", .{mailbox}));
-    session.selected = true;
-    try session.emit(.session_opened);
-    const status_command = try std.fmt.allocPrint(arena, "STATUS {s} (MESSAGES UIDNEXT UIDVALIDITY)", .{mailbox});
     while (true) {
-        if (session.caps.idle and !settings.poll_only) {
-            session.idle() catch |err| switch (err) {
-                // Some servers advertise IDLE but reject it for a given
-                // account. A tagged rejection leaves command mode intact.
-                error.ImapCommandRejected => session.caps.idle = false,
-                else => return err,
-            };
-        } else {
-            try Io.sleep(io, .fromSeconds(settings.poll_seconds), .awake);
-            try session.command("NOOP");
-            try session.command(status_command);
-        }
+        try session.idle();
     }
 }
 
@@ -617,7 +709,7 @@ test "native IMAP connects, authenticates, watches new mail and renews IDLE" {
     }
 }
 
-fn fakePollingImap(io: Io, listener: *Io.net.Server, reject_idle: bool) !void {
+fn fakeNoIdleImap(io: Io, listener: *Io.net.Server, reject_idle: bool) !void {
     const stream = try listener.accept(io);
     defer stream.close(io);
     var read_buffer: [4096]u8 = undefined;
@@ -631,21 +723,17 @@ fn fakePollingImap(io: Io, listener: *Io.net.Server, reject_idle: bool) !void {
     try w.flush();
     const caps = if (reject_idle) "* CAPABILITY IMAP4rev1 IDLE\r\n" else "* CAPABILITY IMAP4rev1\r\n";
     try fakeReply(w, try fakeExpect(r, "CAPABILITY", &tag_buffer), caps);
-    try fakeReply(w, try fakeExpect(r, "EXAMINE \"INBOX\"", &tag_buffer), "* 1 EXISTS\r\n* OK [UIDNEXT 2] fake\r\n* OK [UIDVALIDITY 1] fake\r\n");
     if (reject_idle) {
+        try fakeReply(w, try fakeExpect(r, "EXAMINE \"INBOX\"", &tag_buffer), "* 1 EXISTS\r\n* OK [UIDNEXT 2] fake\r\n* OK [UIDVALIDITY 1] fake\r\n");
         const idle_tag = try fakeExpect(r, "IDLE", &tag_buffer);
         try w.print("{s} NO IDLE disabled\r\n", .{idle_tag});
         try w.flush();
     }
-    try fakeReply(w, try fakeExpect(r, "NOOP", &tag_buffer), "");
-    try fakeReply(w, try fakeExpect(r, "STATUS \"INBOX\" (MESSAGES UIDNEXT UIDVALIDITY)", &tag_buffer), "* STATUS INBOX (MESSAGES 1 UIDNEXT 3 UIDVALIDITY 1)\r\n");
-    // Wait until the next polling round or EOF, then finish the session.
-    _ = try fakeExpect(r, "NOOP", &tag_buffer);
-    try w.writeAll("* BYE fixture done\r\n");
-    try w.flush();
+    // The watcher must close instead of sending mailbox polling commands.
+    try std.testing.expect((try r.takeDelimiter('\n')) == null);
 }
 
-test "IMAP polling catches arrivals with unchanged message count, including rejected IDLE" {
+test "IMAP without IDLE or with rejected IDLE closes without polling or emitting arrivals" {
     const io = std.testing.io;
     for ([_]bool{ false, true }) |reject_idle| {
         var state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -653,7 +741,7 @@ test "IMAP polling catches arrivals with unchanged message count, including reje
         const arena = state.allocator();
         var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
         defer listener.deinit(io);
-        var server = try Io.concurrent(io, fakePollingImap, .{ io, &listener, reject_idle });
+        var server = try Io.concurrent(io, fakeNoIdleImap, .{ io, &listener, reject_idle });
         defer server.cancel(io) catch {};
         var record: TestEvents = .{};
         const settings: config.Imap = .{
@@ -662,12 +750,11 @@ test "IMAP polling catches arrivals with unchanged message count, including reje
             .username = "fixture@example.invalid",
             .mechanism = .plain,
             .credential = .{ .raw = "unused" },
-            .poll_seconds = 1,
         };
         const result = watchSession(arena, io, "fake-imap", settings, .{ .context = &record, .receive = TestEvents.receive });
         try server.await(io);
-        try std.testing.expectError(error.ImapDisconnected, result);
-        try std.testing.expectEqualSlices(events.Kind, &.{ .session_opened, .mail_arrived }, record.kinds[0..record.len]);
+        try std.testing.expectError(error.ImapIdleUnavailable, result);
+        try std.testing.expectEqual(@as(usize, 0), record.len);
     }
 }
 
@@ -730,7 +817,15 @@ fn tlsImap(io: Io, listener: *Io.net.Server, tls: *const fixture_tls.Context, mo
     var buffer: [4096]u8 = undefined;
     const command = try session.line(&buffer);
     try std.testing.expect(mem.endsWith(u8, command, " IDLE"));
-    try session.writeAll("+ idling\r\n* 2 EXISTS\r\n* BYE fixture done\r\n");
+    var idle_tag: [32]u8 = undefined;
+    const tag_end = mem.findScalar(u8, command, ' ') orelse return error.InvalidFixtureCommand;
+    @memcpy(idle_tag[0..tag_end], command[0..tag_end]);
+    try session.writeAll("+ idling\r\n* 2 EXISTS\r\n");
+    try std.testing.expectEqualStrings("DONE", try session.line(&buffer));
+    try session.writeAll(idle_tag[0..tag_end]);
+    try session.writeAll(" OK idle complete\r\n");
+    try std.testing.expect(mem.endsWith(u8, try session.line(&buffer), " IDLE"));
+    try session.writeAll("+ idling\r\n* BYE fixture done\r\n");
 }
 
 test "IMAP accepts trusted TLS and STARTTLS, refuses unknown roots, wrong hosts and downgrade attempts" {
@@ -755,7 +850,7 @@ test "IMAP accepts trusted TLS and STARTTLS, refuses unknown roots, wrong hosts 
             .username = "fixture@example.invalid",
             .mechanism = .plain,
             .credential = .{ .raw = "fake-password" },
-            .idle_seconds = 5,
+            .idle_seconds = 1,
         };
         const result = watchSessionWithCa(arena, io, "fake-imap", settings, .{ .context = &record, .receive = TestEvents.receive }, if (mode == .unknown_ca) null else tls.ca_path);
         try peer.await(io);

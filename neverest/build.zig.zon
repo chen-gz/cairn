@@ -1,0 +1,11 @@
+.{
+    .name = .neverest,
+    .fingerprint = 0x2934e68fe0b5d68f,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .himalaya = .{ .path = "../himalaya" },
+        .carillon = .{ .path = "../carillon" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}

@@ -297,6 +297,7 @@
     $("setupPasswordField").hidden = oauth;
     $("setupPassword").required = !oauth;
     $("setupOAuthField").hidden = !oauth;
+    $("setupOutlookImapHint").hidden = provider !== "outlook";
     $("setupPimField").hidden = !icloud && !oauth;
     $("submitSetupBtn").textContent = oauth ? "Start OAuth sign-in" : "Connect account";
     if (oauth) $("setupPassword").value = "";

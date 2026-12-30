@@ -75,7 +75,7 @@ pub const ServerConfig = struct {
     xdg_config_home: []const u8 = "",
     default_account: ?[]const u8 = null,
     api_token: ?[]const u8 = null,
-    neverest_bin: []const u8 = "neverest",
+    sync_options: neverest.native.graph.Options = .{},
 };
 
 pub const MailboxesResult = struct {
@@ -222,7 +222,7 @@ pub const NeverestBackend = struct {
     home_dir: []const u8 = "",
     setup_error: ?anyerror = null,
     image_proxy: ?*remote_image.Proxy = null,
-    carillon_reload: ?*std.atomic.Value(u64) = null,
+    carillon_control: ?*carillon.Control = null,
     oauth_sessions: ?*oauth.Sessions = null,
     oauth_port: u16 = 3579,
     oauth_allowed_hosts: []const u8 = "",
@@ -274,7 +274,7 @@ pub const NeverestBackend = struct {
     fn setupAccountImpl(ctx: *anyopaque, arena: Allocator, req: account_setup.Request) !account_setup.Result {
         const self: *NeverestBackend = @ptrCast(@alignCast(ctx));
         const res = try account_setup.add(arena, self.store, req);
-        if (self.carillon_reload) |seq| _ = seq.fetchAdd(1, .release);
+        if (self.carillon_control) |control| control.reload(self.store.io);
         return res;
     }
 
@@ -395,9 +395,19 @@ pub const NeverestBackend = struct {
             }
         }
         var attempt: usize = 0;
+        const wait_deadline = (Io.Timeout{ .duration = .{ .raw = .fromSeconds(8), .clock = .awake } }).toDeadline(self.store.io);
         const result = while (true) : (attempt += 1) {
             break account_setup.addOAuth(arena, self.store, session.request, folders) catch |err| {
                 if (err == error.SyncInProgress and attempt < 4) {
+                    self.store.waitUntilIdle(wait_deadline) catch |wait_err| {
+                        if (wait_err != error.Canceled) status.message = oauthErrorMessage(err);
+                        return false;
+                    };
+                    continue;
+                }
+                // A separate process can hold the configuration file lock;
+                // unlike the in-process gate it has no completion callback.
+                if (err == error.SetupLockBusy and attempt < 4) {
                     Io.sleep(self.store.io, .fromSeconds(2), .awake) catch return false;
                     continue;
                 }
@@ -408,7 +418,7 @@ pub const NeverestBackend = struct {
                 return false;
             };
         };
-        if (self.carillon_reload) |seq| _ = seq.fetchAdd(1, .release);
+        if (self.carillon_control) |control| control.reload(self.store.io);
         status = .{ .phase = "success", .account = result.account, .ready = result.ready, .first_account = result.first_account };
         return true;
     }
@@ -1052,20 +1062,21 @@ fn oauthErrorMessage(err: anyerror) []const u8 {
         error.AccountAlreadyConfigured => "This account is already configured with a different provider or external configuration.",
         error.SetupConnectionFailed => "OAuth credentials saved, but the provider connection check failed.",
         error.CredentialStoreFailed, error.CredentialStoreUnavailable => "Unable to save OAuth credentials in the platform credential store.",
-        error.SyncInProgress => "OAuth credentials saved. Retry account initialization after the current sync.",
+        error.SyncInProgress, error.SetupLockBusy => "OAuth credentials saved. Retry account initialization after the current sync.",
         else => "OAuth authorization could not be completed. Check the provider and local configuration.",
     };
 }
 
 fn setupErrorResponse(arena: Allocator, err: anyerror) !Response {
+    if (err == error.Canceled) return error.Canceled;
     const status: http.Status, const message: []const u8 = switch (err) {
         error.InvalidEmail => .{ .bad_request, "Enter a valid email address" },
         error.InvalidAppPassword => .{ .bad_request, "Enter a valid app password" },
         error.OAuthAuthorizationRequired => .{ .bad_request, "Authorize this account with OAuth" },
         error.AccountAlreadyConfigured => .{ .conflict, "This email account is already configured" },
-        error.SyncInProgress => .{ .conflict, "Another sync or account setup is running" },
+        error.SyncInProgress, error.SetupLockBusy => .{ .conflict, "Another sync or account setup is running" },
         error.SetupConfigConflict => .{ .conflict, "The account configuration changed or is externally managed; retry after checking the configuration files" },
-        error.SetupConfigInvalid, neverest.StoreError.StoreConfigMismatch => .{ .conflict, "Check the Neverest and Himalaya configuration and shared store path" },
+        error.SetupConfigInvalid, neverest.StoreError.StoreConfigMismatch => .{ .conflict, "Check the shared account configuration and store path" },
         error.SetupConnectionFailed => .{ .bad_gateway, "Provider connection check failed. Check the email address, app password and network connection." },
         error.CredentialStoreFailed => .{ .service_unavailable, "Unable to save the app password in the platform credential store. Unlock the keyring and retry." },
         error.CredentialAlreadyExists => .{ .conflict, "A credential item already exists. Retry account setup." },
@@ -1078,6 +1089,7 @@ fn setupErrorResponse(arena: Allocator, err: anyerror) !Response {
 }
 
 fn backendErrorResponse(arena: Allocator, err: anyerror) !Response {
+    if (err == error.Canceled) return error.Canceled;
     if (err == neverest.StoreError.AccountNotFound) {
         return .{
             .status = .not_found,
@@ -1089,6 +1101,9 @@ fn backendErrorResponse(arena: Allocator, err: anyerror) !Response {
             .status = .conflict,
             .body = try jsonError(arena, "email id exists in multiple mailboxes; specify ?mailbox="),
         };
+    }
+    if (err == neverest.StoreError.AmbiguousMailbox) {
+        return .{ .status = .conflict, .body = try jsonError(arena, "mailbox name exists on multiple sources; specify the collection id") };
     }
     if (err == neverest.StoreError.BodyNotHydrated) {
         return .{
@@ -1118,7 +1133,7 @@ fn backendErrorResponse(arena: Allocator, err: anyerror) !Response {
         return .{ .status = .conflict, .body = try jsonError(arena, "sync already in progress") };
     }
     if (err == neverest.StoreError.StoreConfigMismatch) {
-        return .{ .status = .conflict, .body = try jsonError(arena, "CLI config store root or account does not match Cairn; check Neverest and Himalaya config.toml") };
+        return .{ .status = .conflict, .body = try jsonError(arena, "Configured store root or account does not match Cairn; check the shared config.toml") };
     }
     if (err == neverest.StoreError.SendConfigMissing) {
         return .{
@@ -1145,12 +1160,12 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
     defer oauth_sessions.deinit();
 
     var write_mutex: Io.Mutex = .init;
-    var sync_running: std.atomic.Value(bool) = .init(false);
-    var carillon_reload: std.atomic.Value(u64) = .init(0);
+    var carillon_control: carillon.Control = .{};
+    var sync_gate: neverest.SyncGate = .{ .completion = carillon_control.syncCompletion() };
     var nv_backend: NeverestBackend = .{
         .home_dir = cfg.home_dir,
         .image_proxy = &image_proxy,
-        .carillon_reload = &carillon_reload,
+        .carillon_control = &carillon_control,
         .oauth_sessions = &oauth_sessions,
         .oauth_port = cfg.listen_port,
         .oauth_allowed_hosts = cfg.allowed_hosts,
@@ -1160,9 +1175,10 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
             .default_account = cfg.default_account,
             .xdg_config_home = cfg.xdg_config_home,
             .home_dir = cfg.home_dir,
-            .neverest_bin = cfg.neverest_bin,
+            .gpa = gpa,
+            .sync_options = cfg.sync_options,
             .write_mutex = &write_mutex,
-            .sync_running = &sync_running,
+            .sync_gate = &sync_gate,
             .db_pool = &db_pool,
         },
     };
@@ -1186,7 +1202,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
     var conn_group: Io.Group = .init;
     defer conn_group.cancel(io);
 
-    watcher.startStoreWatcher(gpa, io, cfg.store_root, &event_hub) catch |err| {
+    conn_group.concurrent(io, watcher.watchStore, .{ gpa, io, cfg.store_root, &event_hub }) catch |err| {
         std.log.warn("failed to start store watcher: {s}", .{@errorName(err)});
     };
     if (declared_accounts.len > 0) {
@@ -1198,7 +1214,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
         .gpa = gpa,
         .store = nv_backend.store,
         .hub = &event_hub,
-        .reload_seq = &carillon_reload,
+        .control = &carillon_control,
     }}) catch |err| {
         std.log.warn("unable to start carillon watcher: {s}", .{@errorName(err)});
     };
@@ -1210,6 +1226,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
 
     while (true) {
         const stream = listener.accept(io) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
             std.log.err("accept failed: {s}", .{@errorName(err)});
             continue;
         };
@@ -1234,14 +1251,27 @@ fn initializeDeclaredAccounts(gpa: Allocator, store: neverest.Store, declared: [
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const allocator = arena.allocator();
-        const existing = store.listAccounts(allocator) catch continue;
+        const existing = store.listAccounts(allocator) catch |err| {
+            if (err == error.Canceled) return;
+            continue;
+        };
         for (existing) |account| {
             if (mem.eql(u8, account.name, definition.name)) break;
         } else {
             var attempt: usize = 0;
+            const wait_deadline = (Io.Timeout{ .duration = .{ .raw = .fromSeconds(8), .clock = .awake } }).toDeadline(store.io);
             while (attempt < 5) : (attempt += 1) {
                 const result = account_setup.initialize(allocator, store, definition.name) catch |err| {
+                    if (err == error.Canceled) return;
                     if (err == error.SyncInProgress and attempt + 1 < 5) {
+                        store.waitUntilIdle(wait_deadline) catch |wait_err| {
+                            if (wait_err == error.Canceled) return;
+                            std.log.warn("declarative account initialization waiting for sync timed out for '{s}'", .{definition.name});
+                            break;
+                        };
+                        continue;
+                    }
+                    if (err == error.SetupLockBusy and attempt + 1 < 5) {
                         Io.sleep(store.io, .fromSeconds(2), .awake) catch return;
                         continue;
                     }
@@ -1286,7 +1316,7 @@ pub fn serveConnection(
             error.ReadFailed => {
                 if (stream_reader.timed_out) return;
                 if (stream_reader.err) |io_err| switch (io_err) {
-                    error.ConnectionResetByPeer, error.SocketUnconnected, error.ConnectionTimedOut => return,
+                    error.ConnectionResetByPeer, error.SocketUnconnected, error.ConnectionTimedOut, error.Canceled => return,
                     else => {
                         std.log.warn("http receiveHead read error: {s}", .{@errorName(io_err)});
                         return;
@@ -1351,11 +1381,10 @@ pub fn serveConnection(
                 }
             }
             // Move connection slot from normal API pool to dedicated SSE pool,
-            // and use a raw stream writer without read timeout for long-lived SSE.
+            // retaining the write deadline for stalled clients.
             _ = active_conns.fetchSub(1, .monotonic);
             released_conn = true;
-            var sse_writer = stream.writer(io, &send_buf);
-            serveSse(io, stream.socket.handle, &sse_writer.interface, event_hub, active_sse);
+            serveSse(io, stream.socket.handle, &stream_writer.interface, event_hub, active_sse);
             return;
         }
 
@@ -1419,6 +1448,7 @@ pub fn serveConnection(
             api_token,
             backend,
         ) catch |err| blk: {
+            if (err == error.Canceled) return;
             std.log.err("dispatch error: {s}", .{@errorName(err)});
             break :blk Response{
                 .status = .internal_server_error,
@@ -1899,9 +1929,10 @@ test "serveConnection handles HEAD /events, security headers, >64KiB body, and 4
         var client = try listener.socket.address.connect(io, .{ .mode = .stream });
         const server_stream = try listener.accept(io);
         _ = active_conns.fetchAdd(1, .monotonic);
-        const th = try std.Thread.spawn(.{}, serveConnection, .{
+        var th = try Io.concurrent(io, serveConnection, .{
             std.testing.allocator, io, server_stream, "127.0.0.1", "", "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
         });
+        defer th.cancel(io);
 
         var wbuf: [512]u8 = undefined;
         var cw = client.writer(io, &wbuf);
@@ -1913,7 +1944,7 @@ test "serveConnection handles HEAD /events, security headers, >64KiB body, and 4
         const resp_bytes = try cr.interface.allocRemaining(std.testing.allocator, .limited(16 * 1024));
         defer std.testing.allocator.free(resp_bytes);
         client.close(io);
-        th.join();
+        th.await(io);
 
         try std.testing.expect(mem.startsWith(u8, resp_bytes, "HTTP/1.1 200 OK\r\n"));
         try std.testing.expect(mem.find(u8, resp_bytes, "content-type: text/event-stream; charset=utf-8\r\n") != null);
@@ -1926,9 +1957,10 @@ test "serveConnection handles HEAD /events, security headers, >64KiB body, and 4
         var client = try listener.socket.address.connect(io, .{ .mode = .stream });
         const server_stream = try listener.accept(io);
         _ = active_conns.fetchAdd(1, .monotonic);
-        const th = try std.Thread.spawn(.{}, serveConnection, .{
+        var th = try Io.concurrent(io, serveConnection, .{
             std.testing.allocator, io, server_stream, "127.0.0.1", "", "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
         });
+        defer th.cancel(io);
 
         const filler = try std.testing.allocator.alloc(u8, 70 * 1024);
         defer std.testing.allocator.free(filler);
@@ -1954,7 +1986,7 @@ test "serveConnection handles HEAD /events, security headers, >64KiB body, and 4
         const resp_bytes = try cr.interface.allocRemaining(std.testing.allocator, .limited(16 * 1024));
         defer std.testing.allocator.free(resp_bytes);
         client.close(io);
-        th.join();
+        th.await(io);
 
         try std.testing.expect(mem.startsWith(u8, resp_bytes, "HTTP/1.1 200 OK\r\n"));
         try std.testing.expect(mem.find(u8, resp_bytes, "x-content-type-options: nosniff\r\n") != null);
@@ -1967,9 +1999,10 @@ test "serveConnection handles HEAD /events, security headers, >64KiB body, and 4
         var client = try listener.socket.address.connect(io, .{ .mode = .stream });
         const server_stream = try listener.accept(io);
         _ = active_conns.fetchAdd(1, .monotonic);
-        const th = try std.Thread.spawn(.{}, serveConnection, .{
+        var th = try Io.concurrent(io, serveConnection, .{
             std.testing.allocator, io, server_stream, "127.0.0.1", "", "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
         });
+        defer th.cancel(io);
 
         var wbuf: [512]u8 = undefined;
         var cw = client.writer(io, &wbuf);
@@ -1984,7 +2017,7 @@ test "serveConnection handles HEAD /events, security headers, >64KiB body, and 4
         const resp_bytes = try cr.interface.allocRemaining(std.testing.allocator, .limited(16 * 1024));
         defer std.testing.allocator.free(resp_bytes);
         client.close(io);
-        th.join();
+        th.await(io);
 
         try std.testing.expect(mem.startsWith(u8, resp_bytes, "HTTP/1.1 413 Payload Too Large\r\n"));
     }
@@ -1994,9 +2027,10 @@ test "serveConnection handles HEAD /events, security headers, >64KiB body, and 4
         var client = try listener.socket.address.connect(io, .{ .mode = .stream });
         const server_stream = try listener.accept(io);
         _ = active_conns.fetchAdd(1, .monotonic);
-        const th = try std.Thread.spawn(.{}, serveConnection, .{
+        var th = try Io.concurrent(io, serveConnection, .{
             std.testing.allocator, io, server_stream, "127.0.0.1", "", "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
         });
+        defer th.cancel(io);
 
         var wbuf: [4096]u8 = undefined;
         var cw = client.writer(io, &wbuf);
@@ -2029,7 +2063,7 @@ test "serveConnection handles HEAD /events, security headers, >64KiB body, and 4
         }
         const resp_bytes = resp_buf[0..resp_len];
         client.close(io);
-        th.join();
+        th.await(io);
 
         try std.testing.expect(mem.startsWith(u8, resp_bytes, "HTTP/1.1 413 Payload Too Large\r\n"));
         try std.testing.expect(mem.find(u8, resp_bytes, "\"request body too large\"") != null);
@@ -2050,9 +2084,10 @@ test "serveConnection releases SSE slot promptly when client disconnects" {
     var client = try listener.socket.address.connect(io, .{ .mode = .stream });
     const server_stream = try listener.accept(io);
     _ = active_conns.fetchAdd(1, .monotonic);
-    const th = try std.Thread.spawn(.{}, serveConnection, .{
+    var th = try Io.concurrent(io, serveConnection, .{
         std.testing.allocator, io, server_stream, "127.0.0.1", "", "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
     });
+    defer th.cancel(io);
 
     var wbuf: [512]u8 = undefined;
     var cw = client.writer(io, &wbuf);
@@ -2074,7 +2109,7 @@ test "serveConnection releases SSE slot promptly when client disconnects" {
     try std.testing.expectEqual(@as(usize, 1), active_sse.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 0), active_conns.load(.monotonic));
 
-    // Live change notification wakes the pipe immediately.
+    // Live change notification wakes the waiting task immediately.
     event_hub.notify(io);
     var ev_buf: [256]u8 = undefined;
     var ev_len: usize = 0;
@@ -2087,12 +2122,53 @@ test "serveConnection releases SSE slot promptly when client disconnects" {
     }
     try std.testing.expect(mem.find(u8, ev_buf[0..ev_len], "event: change\ndata: {\"v\":2}\n\n") != null);
 
-    // Closing the client must wake poll() immediately via kernel FIN/HUP (not polling or 25s heartbeat).
+    // The pending peer read must complete immediately when the client closes.
     const t0 = Io.Timestamp.now(io, .awake);
     client.close(io);
-    th.join();
+    th.await(io);
     const elapsed_ms = t0.untilNow(io, .awake).toMilliseconds();
 
     try std.testing.expectEqual(@as(usize, 0), active_sse.load(.monotonic));
     try std.testing.expect(elapsed_ms < 500);
+}
+
+test "serveConnection cancels an idle SSE connection and releases its slot" {
+    const io = std.testing.io;
+    const listen_addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    var mock: MockBackend = .{};
+    var active_conns: std.atomic.Value(usize) = .init(1);
+    var active_sse: std.atomic.Value(usize) = .init(0);
+    var event_hub: watcher.EventHub = .{};
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const stream = try listener.accept(io);
+    var task = try Io.concurrent(io, serveConnection, .{
+        std.testing.allocator, io, stream, "127.0.0.1", "", "secret", mock.backend(), &active_conns, &active_sse, &event_hub,
+    });
+    defer task.cancel(io);
+
+    var wbuf: [512]u8 = undefined;
+    var writer = client.writer(io, &wbuf);
+    try writer.interface.writeAll("GET /events?token=secret HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    try writer.interface.flush();
+
+    var rbuf: [1024]u8 = undefined;
+    var reader = TimedStreamReader.init(client, io, &rbuf, 2000);
+    var received: [1024]u8 = undefined;
+    var len: usize = 0;
+    while (mem.find(u8, received[0..len], ": connected\n\n") == null) {
+        var data = [_][]u8{received[len..]};
+        try std.testing.expect(data[0].len > 0);
+        len += try reader.interface.readVec(&data);
+    }
+    try std.testing.expectEqual(@as(usize, 1), active_sse.load(.monotonic));
+
+    const start = Io.Timestamp.now(io, .awake);
+    task.cancel(io);
+    try std.testing.expect(start.untilNow(io, .awake).toMilliseconds() < 1000);
+    try std.testing.expectEqual(@as(usize, 0), active_sse.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), active_conns.load(.monotonic));
 }

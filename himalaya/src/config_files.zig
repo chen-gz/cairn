@@ -5,16 +5,23 @@ const Allocator = std.mem.Allocator;
 pub const max_config_bytes = 1024 * 1024;
 
 pub const Files = struct {
+    imported_base: ?[]const u8 = null,
+    imported_managed: ?[]const u8 = null,
     base: ?[]const u8,
     managed: ?[]const u8,
     destination: []const u8,
 
-    pub fn paths(self: Files) [2]?[]const u8 {
-        return .{ self.base, self.managed };
+    pub fn paths(self: Files) [4]?[]const u8 {
+        return .{ self.imported_base, self.imported_managed, self.base, self.managed };
+    }
+
+    pub fn empty(self: Files) bool {
+        for (self.paths()) |path| if (path != null) return false;
+        return true;
     }
 
     pub fn appendArgs(self: Files, arena: Allocator, argv: *std.ArrayList([]const u8)) !void {
-        if (self.base == null and self.managed == null) return error.NoAccountConfig;
+        if (self.empty()) return error.NoAccountConfig;
         for (self.paths()) |path| {
             if (path) |value| try argv.appendSlice(arena, &.{ "-c", value });
         }
@@ -50,15 +57,15 @@ test "locate falls back from XDG_CONFIG_HOME to HOME and ignores dangling symlin
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/neverest/config.toml", .data = "[accounts.gmail]\n" });
 
     const fallback = try locate(arena, io, home, xdg, "neverest");
-    try std.testing.expect(fallback.base != null);
-    try std.testing.expect(std.mem.endsWith(u8, fallback.base.?, "/.config/neverest/config.toml"));
-    try std.testing.expect(fallback.managed == null);
+    try std.testing.expect(fallback.imported_base != null);
+    try std.testing.expect(std.mem.endsWith(u8, fallback.imported_base.?, "/.config/neverest/config.toml"));
+    try std.testing.expect(fallback.imported_managed == null);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "xdg/neverest/cairn.toml", .data = "# managed\n" });
     const custom = try locate(arena, io, home, xdg, "neverest");
-    try std.testing.expect(custom.base == null);
-    try std.testing.expect(custom.managed != null);
-    try std.testing.expect(std.mem.endsWith(u8, custom.managed.?, "/xdg/neverest/cairn.toml"));
+    try std.testing.expect(custom.imported_base == null);
+    try std.testing.expect(custom.imported_managed != null);
+    try std.testing.expect(std.mem.endsWith(u8, custom.imported_managed.?, "/xdg/neverest/cairn.toml"));
 }
 
 fn atDirectory(arena: Allocator, io: Io, directory: []const u8, tool: []const u8) !Files {
@@ -66,8 +73,8 @@ fn atDirectory(arena: Allocator, io: Io, directory: []const u8, tool: []const u8
     const managed = try std.fs.path.join(arena, &.{ directory, tool, "cairn.toml" });
     const base_kind = try fileKind(io, base);
     const managed_kind = try fileKind(io, managed);
-    // Generated accounts live in a distinct file. The two embedded CLIs
-    // support repeated -c arguments and merge the files in order.
+    // Generated accounts live in a distinct file. The native CLIs support
+    // repeated -c arguments and merge the files in order.
     return .{
         .base = if (base_kind != null) base else null,
         .managed = if (managed_kind != null) managed else null,
@@ -104,18 +111,43 @@ fn migrationMarker(arena: Allocator, files: Files) ![]const u8 {
     return std.fs.path.join(arena, &.{ directory, ".legacy-imported" });
 }
 
-/// Native tools share Cairn's XDG configuration directory. Until the first
-/// Cairn startup imports an older configuration, read it as a fallback.
-/// Neverest continues to use its own upstream configuration layout.
+/// Neverest and Himalaya read the same ordered account documents. Legacy
+/// owner settings remain readable until Cairn imports them privately.
 pub fn locate(arena: Allocator, io: Io, home: []const u8, xdg: []const u8, tool: []const u8) !Files {
-    if (!nativeTool(tool)) return legacyLocate(arena, io, home, xdg, tool);
+    const shared_mail = std.mem.eql(u8, tool, "himalaya") or std.mem.eql(u8, tool, "neverest");
+    const native = if (shared_mail) "himalaya" else tool;
+    if (!nativeTool(native)) return legacyLocate(arena, io, home, xdg, tool);
     const directory = try cairnDirectory(arena, home, xdg);
-    const central = try atDirectory(arena, io, directory, tool);
-    if (central.base != null or central.managed != null or
-        try fileKind(io, try migrationMarker(arena, central)) != null) return central;
-    var legacy = try legacyLocate(arena, io, home, xdg, tool);
-    legacy.destination = central.destination;
-    return legacy;
+    var central = try atDirectory(arena, io, directory, native);
+    if (central.base == null and central.managed == null and try fileKind(io, try migrationMarker(arena, central)) == null) {
+        const legacy = try legacyLocate(arena, io, home, xdg, native);
+        central.base = legacy.base;
+        central.managed = legacy.managed;
+    }
+    if (shared_mail) {
+        const paths = try ownerImportPaths(arena, central);
+        if (try fileKind(io, paths.marker) != null) {
+            const marker = try Io.Dir.cwd().readFileAlloc(io, paths.marker, arena, .limited(64));
+            central.imported_base = if (try fileKind(io, paths.base) != null) paths.base else null;
+            if (!std.mem.eql(u8, marker, "base-only\n")) central.imported_managed = if (try fileKind(io, paths.managed) != null) paths.managed else null;
+        } else {
+            const legacy = try legacyLocate(arena, io, home, xdg, "neverest");
+            central.imported_base = legacy.base;
+            central.imported_managed = legacy.managed;
+        }
+    }
+    return central;
+}
+
+const OwnerImportPaths = struct { base: []const u8, managed: []const u8, marker: []const u8 };
+
+fn ownerImportPaths(arena: Allocator, files: Files) !OwnerImportPaths {
+    const directory = std.fs.path.dirname(files.destination) orelse return error.NoAccountConfig;
+    return .{
+        .base = try std.fs.path.join(arena, &.{ directory, "legacy-neverest.toml" }),
+        .managed = try std.fs.path.join(arena, &.{ directory, "legacy-neverest-managed.toml" }),
+        .marker = try std.fs.path.join(arena, &.{ directory, ".neverest-imported" }),
+    };
 }
 
 fn copyPrivate(arena: Allocator, io: Io, original: ?[]const u8, destination: []const u8) !void {
@@ -157,6 +189,29 @@ pub fn migrateNative(arena: Allocator, io: Io, home: []const u8, xdg: []const u8
     try file.sync(io);
 }
 
+/// Preserve external owner configuration in the shared configuration folder.
+/// Managed configuration can be regenerated from Cairn's account definitions.
+pub fn migrateOwner(arena: Allocator, io: Io, home: []const u8, xdg: []const u8, regenerates_managed: bool) !void {
+    const root = try cairnDirectory(arena, home, xdg);
+    const central = try atDirectory(arena, io, root, "himalaya");
+    const paths = try ownerImportPaths(arena, central);
+    if (try fileKind(io, paths.marker) != null) return;
+    const legacy = try legacyLocate(arena, io, home, xdg, "neverest");
+    if (legacy.empty() and central.empty() and !regenerates_managed) return;
+    const directory = std.fs.path.dirname(central.destination) orelse return error.NoAccountConfig;
+    _ = try Io.Dir.cwd().createDirPathStatus(io, directory, .fromMode(0o700));
+    try copyPrivate(arena, io, legacy.base, paths.base);
+    if (!regenerates_managed) try copyPrivate(arena, io, legacy.managed, paths.managed);
+    var marker = try Io.Dir.cwd().createFileAtomic(io, paths.marker, .{ .permissions = .fromMode(0o600) });
+    defer marker.deinit(io);
+    try marker.file.writeStreamingAll(io, if (regenerates_managed) "base-only\n" else "base-and-managed\n");
+    try marker.file.sync(io);
+    marker.link(io) catch |err| switch (err) {
+        error.PathAlreadyExists => return,
+        else => return err,
+    };
+}
+
 test "Cairn imports legacy native configuration once and preserves its source" {
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -187,4 +242,38 @@ test "Cairn imports legacy native configuration once and preserves its source" {
         const removed = try locate(arena, io, home, xdg, tool);
         try std.testing.expect(removed.base == null and removed.managed == null);
     }
+}
+
+test "Neverest and Himalaya load the same private legacy imports and shared overlay" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const xdg = try std.fs.path.join(arena, &.{ home, "xdg" });
+    try tmp.dir.createDirPath(io, "xdg/neverest");
+    try tmp.dir.createDirPath(io, "xdg/himalaya");
+    try tmp.dir.writeFile(io, .{ .sub_path = "xdg/neverest/config.toml", .data = "[accounts.external]\nimap.server = 'imaps://localhost'\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "xdg/neverest/cairn.toml", .data = "[accounts.old-managed]\nstore.root = '/old'\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "xdg/himalaya/config.toml", .data = "[accounts.external]\npimdir.root = '/shared'\n" });
+    const before = try locate(arena, io, home, xdg, "neverest");
+    const before_producer = try locate(arena, io, home, xdg, "himalaya");
+    try std.testing.expectEqualStrings(before.imported_base.?, before_producer.imported_base.?);
+    try std.testing.expectEqualStrings(before.base.?, before_producer.base.?);
+    try migrateNative(arena, io, home, xdg, "himalaya");
+    try migrateOwner(arena, io, home, xdg, true);
+    const owner = try locate(arena, io, home, xdg, "neverest");
+    const producer = try locate(arena, io, home, xdg, "himalaya");
+    try std.testing.expectEqualStrings(owner.imported_base.?, producer.imported_base.?);
+    try std.testing.expectEqualStrings(owner.base.?, producer.base.?);
+    try std.testing.expectEqualStrings(owner.destination, producer.destination);
+    try std.testing.expect(owner.imported_managed == null);
+    try std.testing.expectEqualStrings("[accounts.external]\nimap.server = 'imaps://localhost'\n", try Io.Dir.cwd().readFileAlloc(io, owner.imported_base.?, arena, .limited(256)));
+    try std.testing.expectEqual(@as(u32, 0), @as(u32, @intCast((try Io.Dir.cwd().statFile(io, owner.imported_base.?, .{})).permissions.toMode())) & 0o077);
+    try Io.Dir.cwd().deleteFile(io, owner.imported_base.?);
+    try migrateOwner(arena, io, home, xdg, true);
+    try std.testing.expect((try locate(arena, io, home, xdg, "neverest")).imported_base == null);
+    try std.testing.expectEqualStrings("[accounts.external]\nimap.server = 'imaps://localhost'\n", try tmp.dir.readFileAlloc(io, "xdg/neverest/config.toml", arena, .limited(256)));
 }

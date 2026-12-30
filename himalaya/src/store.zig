@@ -57,7 +57,7 @@ pub fn parseId(raw: []const u8) !i64 {
     return n;
 }
 
-fn identity(db: Db, arena: Allocator) !Identity {
+pub fn identity(db: Db, arena: Allocator) !Identity {
     const version = try db.prepare("PRAGMA user_version", &.{});
     defer version.close();
     if (!try version.next() or version.int(0) != 1) return error.StoreVersion;
@@ -144,7 +144,7 @@ pub const Client = struct {
 
     fn openDb(self: Client, arena: Allocator, write: bool) !Db {
         const path = try self.checkedPath(arena);
-        const db = try Db.open(arena, path, write);
+        const db = try Db.open(self.io, arena, path, write);
         errdefer db.close();
         _ = try identity(db, arena);
         return db;
@@ -163,14 +163,17 @@ pub const Client = struct {
         const alias = self.aliases.get(mailbox) orelse mailbox;
         const role = try std.ascii.allocLowerString(arena, mailbox);
         const stmt = try db.prepare(
-            "SELECT id FROM collections WHERE account=?1 AND kind='message/rfc822' " ++
+            "SELECT id,CASE WHEN id=?2 THEN 0 WHEN id=?3 THEN 1 WHEN role=?4 THEN 2 WHEN name=?2 THEN 3 ELSE 4 END AS priority FROM collections WHERE account=?1 AND kind='message/rfc822' " ++
                 "AND (id=?2 OR name=?2 OR id=?3 OR name=?3 COLLATE NOCASE OR role=?4) " ++
-                "ORDER BY CASE WHEN id=?2 THEN 0 WHEN name=?2 THEN 1 WHEN role=?4 THEN 2 WHEN id=?3 THEN 3 ELSE 4 END, id LIMIT 1",
+                "ORDER BY priority,id LIMIT 2",
             &.{ .{ .text = self.account }, .{ .text = mailbox }, .{ .text = alias }, .{ .text = role } },
         );
         defer stmt.close();
         if (!try stmt.next()) return error.MailboxNotFound;
-        return stmt.text(arena, 0);
+        const id = try stmt.text(arena, 0);
+        const priority = stmt.int(1);
+        if (try stmt.next() and stmt.int(1) == priority) return error.AmbiguousMailbox;
+        return id;
     }
 
     pub fn resolveMailbox(self: Client, arena: Allocator, name: []const u8) ![]const u8 {
@@ -182,7 +185,7 @@ pub const Client = struct {
     fn begin(self: Client, db: Db, arena: Allocator) !Identity {
         _ = self;
         try db.exec("BEGIN IMMEDIATE;");
-        errdefer db.exec("ROLLBACK;") catch {};
+        errdefer db.rollback();
         return identity(db, arena);
     }
 
@@ -239,7 +242,7 @@ pub const Client = struct {
         const db = try self.openDb(arena, true);
         defer db.close();
         const store_id = try self.begin(db, arena);
-        defer db.exec("ROLLBACK;") catch {};
+        defer db.rollback();
         const col = try self.collection(db, arena, mailbox);
         var items: std.ArrayList(Flagged) = .empty;
         var errors: std.ArrayList(ItemError) = .empty;
@@ -292,10 +295,10 @@ pub const Client = struct {
         const db = try self.openDb(arena, true);
         defer db.close();
         const store_id = try self.begin(db, arena);
-        defer db.exec("ROLLBACK;") catch {};
+        defer db.rollback();
         const col = try self.collection(db, arena, mailbox);
         // Like Himalaya's delete, file into Trash first; remove permanently if already there.
-        const trash = try self.collection(db, arena, "trash");
+        const trash = try self.trashCollection(db, arena, col);
         const target: ?[]const u8 = if (mem.eql(u8, trash, col)) null else trash;
         var result = try self.changeInTransaction(db, arena, store_id, col, target, ids, if (target != null) "move" else "remove");
         result.action = if (target != null) "moved-to-trash" else "deleted";
@@ -303,13 +306,48 @@ pub const Client = struct {
         return result;
     }
 
+    fn trashCollection(self: Client, db: Db, arena: Allocator, col: []const u8) ![]const u8 {
+        const configured = self.collection(db, arena, "trash") catch |err| switch (err) {
+            error.MailboxNotFound, error.AmbiguousMailbox => null,
+            else => return err,
+        };
+        const origin_sources = try sources(db, arena, col, null, false);
+        if (configured) |trash| {
+            const target_sources = try sources(db, arena, trash, null, false);
+            if (origin_sources.len == 0 or target_sources.len == 0) return trash;
+            for (origin_sources) |source| if (mail.hasFlag(target_sources, source)) return trash;
+        }
+        // An account-wide Trash role can belong to another endpoint. A
+        // normal delete must stay on the message's own source; it must not
+        // implicitly copy private mail to an unrelated remote account.
+        const query = try db.prepare(
+            "SELECT DISTINCT c.id FROM collections c JOIN sources target ON target.collection=c.id JOIN sources origin ON origin.source=target.source " ++
+                "WHERE origin.collection=?1 AND c.account=?2 AND c.kind='message/rfc822' AND (c.role='trash' OR lower(c.name) IN ('trash','bin','deleted items','deleted messages','[gmail]/trash','[gmail]/bin')) ORDER BY c.id LIMIT 2",
+            &.{ .{ .text = col }, .{ .text = self.account } },
+        );
+        defer query.close();
+        if (!try query.next()) return error.MailboxNotFound;
+        const trash = try query.text(arena, 0);
+        if (try query.next()) return error.AmbiguousMailbox;
+        return trash;
+    }
+
     fn changeMessages(self: Client, arena: Allocator, from: []const u8, to: []const u8, ids: []const i64, kind: []const u8) !ChangeResult {
         const db = try self.openDb(arena, true);
         defer db.close();
         const store_id = try self.begin(db, arena);
-        defer db.exec("ROLLBACK;") catch {};
+        defer db.rollback();
         const source = try self.collection(db, arena, from);
         const target = try self.collection(db, arena, to);
+        if (!mem.eql(u8, target, to)) {
+            const origin_sources = try sources(db, arena, source, null, false);
+            const target_sources = try sources(db, arena, target, null, false);
+            if (origin_sources.len != 0 and target_sources.len != 0) {
+                for (origin_sources) |origin| {
+                    if (mail.hasFlag(target_sources, origin)) break;
+                } else return error.AmbiguousMailbox;
+            }
+        }
         const result = try self.changeInTransaction(db, arena, store_id, source, target, ids, kind);
         try db.exec("COMMIT;");
         return result;
@@ -355,7 +393,7 @@ pub const Client = struct {
         const db = try self.openDb(arena, true);
         defer db.close();
         const store_id = try self.begin(db, arena);
-        defer db.exec("ROLLBACK;") catch {};
+        defer db.rollback();
         const col = try self.collection(db, arena, mailbox);
         const pin = try self.stageAdd(db, arena, store_id, col, flags, body, link, hash_name);
         try self.verifyLock(arena, lock, "objects.lock");
@@ -395,7 +433,7 @@ pub const Client = struct {
         const db = try self.openDb(arena, true);
         defer db.close();
         const store_id = try self.begin(db, arena);
-        defer db.exec("ROLLBACK;") catch {};
+        defer db.rollback();
         const col = try self.collection(db, arena, self.save_copy orelse "sent");
         const performer = try self.submitPerformer(db, arena, col);
         const carries_copy = self.save_copy != null and performer.declared;
@@ -475,7 +513,10 @@ pub const Client = struct {
         if (named.kind != .file or held.inode != named.inode) return error.LockReplaced;
     }
 
-    fn stageBody(self: Client, db: Db, arena: Allocator, body: []const u8, name: []const u8) !void {
+    /// Publish and index a verified content-addressed body while the caller
+    /// holds the shared collector lock and an open database transaction.
+    pub fn stageBody(self: Client, db: Db, arena: Allocator, body: []const u8, name: []const u8) !void {
+        if (!mail.validHash(name) or !mem.eql(u8, &mail.hash(body), name)) return error.InvalidObjectHash;
         const objects = try std.fs.path.join(arena, &.{ self.root, "objects" });
         const shard = try std.fs.path.join(arena, &.{ objects, name[0..2] });
         _ = try Io.Dir.cwd().createDirPathStatus(self.io, shard, private_dir);
@@ -520,7 +561,7 @@ pub const Client = struct {
         const db = try self.openDb(arena, true);
         defer db.close();
         const store_id = try self.begin(db, arena);
-        defer db.exec("ROLLBACK;") catch {};
+        defer db.rollback();
         const row = try store_id.resolve(handle);
         const stmt = try db.prepare("SELECT q.action,q.object,q.error FROM queue q JOIN collections c ON c.id=q.collection WHERE q.id=?1 AND c.account=?2 AND c.kind='message/rfc822'", &.{ .{ .integer = row }, .{ .text = self.account } });
         defer stmt.close();
@@ -543,7 +584,7 @@ pub const Client = struct {
         const db = try self.openDb(arena, false);
         defer db.close();
         try db.exec("BEGIN;");
-        defer db.exec("ROLLBACK;") catch {};
+        defer db.rollback();
         const store_id = try identity(db, arena);
         return self.listQueue(db, arena, store_id, mailbox);
     }
@@ -660,7 +701,7 @@ pub const Client = struct {
         const db = try self.openDb(arena, false);
         defer db.close();
         try db.exec("BEGIN;");
-        defer db.exec("ROLLBACK;") catch {};
+        defer db.rollback();
         const row = try (try identity(db, arena)).resolve(handle);
         const stmt = try db.prepare(
             "SELECT q.collection,q.action,o.hash FROM queue q JOIN collections c ON c.id=q.collection LEFT JOIN objects o ON o.id=q.object WHERE q.id=?1 AND c.account=?2 AND c.kind='message/rfc822'",
@@ -680,7 +721,7 @@ pub const Client = struct {
         const db = try self.openDb(arena, false);
         defer db.close();
         try db.exec("BEGIN;");
-        defer db.exec("ROLLBACK;") catch {};
+        defer db.rollback();
         const store_id = try identity(db, arena);
         const row = try store_id.resolve(handle);
         const listed = try self.listQueue(db, arena, store_id, null);
@@ -693,7 +734,7 @@ pub const Client = struct {
         const db = try self.openDb(arena, false);
         defer db.close();
         try db.exec("BEGIN;");
-        defer db.exec("ROLLBACK;") catch {};
+        defer db.rollback();
         const store_id = try identity(db, arena);
         const row = try store_id.resolve(handle);
         const listed = try self.listQueue(db, arena, store_id, null);
@@ -743,7 +784,7 @@ pub const Client = struct {
     }
 };
 
-fn checkPrivate(arena: Allocator, path: []const u8) !void {
+pub fn checkPrivate(arena: Allocator, path: []const u8) !void {
     const terminated = try arena.dupeSentinel(u8, path, 0);
     if (comptime @import("builtin").os.tag == .linux) {
         const linux = std.os.linux;
@@ -758,7 +799,7 @@ fn checkPrivate(arena: Allocator, path: []const u8) !void {
     }
 }
 
-fn syncDirectory(io: Io, path: []const u8) !void {
+pub fn syncDirectory(io: Io, path: []const u8) !void {
     var directory = try Io.Dir.openDirAbsolute(io, path, .{ .iterate = true });
     defer directory.close(io);
     if (fsync(directory.handle) != 0) return error.BlobSyncFailed;
@@ -804,7 +845,7 @@ fn capabilitySupport(db: Db, arena: Allocator, source: []const u8, col: []const 
     return try stmt.text(arena, 0);
 }
 
-fn checkCapability(db: Db, arena: Allocator, col: []const u8, seq: ?i64, held_only: bool, capability: []const u8, partial: *std.ArrayList([]const u8), exclude: []const []const u8) !void {
+pub fn checkCapability(db: Db, arena: Allocator, col: []const u8, seq: ?i64, held_only: bool, capability: []const u8, partial: *std.ArrayList([]const u8), exclude: []const []const u8) !void {
     const relevant = try sources(db, arena, col, seq, held_only);
     for (relevant) |source| {
         if (mail.hasFlag(exclude, source)) continue;
@@ -819,7 +860,7 @@ fn checkCapability(db: Db, arena: Allocator, col: []const u8, seq: ?i64, held_on
     }
 }
 
-fn flagCapability(flag: []const u8) []const u8 {
+pub fn flagCapability(flag: []const u8) []const u8 {
     const names = [_][]const u8{ "\\Seen", "\\Flagged", "\\Answered", "\\Draft", "$Important", "$Junk" };
     const caps = [_][]const u8{ "mail.flags.seen", "mail.flags.flagged", "mail.flags.answered", "mail.flags.draft", "mail.flags.important", "mail.flags.junk" };
     for (names, caps) |name, cap| if (std.ascii.eqlIgnoreCase(flag, name)) return cap;
@@ -864,7 +905,7 @@ test "pimdir native producer writes compatible queue rows and preserves body pin
     try std.testing.expectEqualStrings("move", listed.actions[2].kind);
     try std.testing.expectEqualStrings("remove", listed.actions[3].kind);
     try std.testing.expectEqualStrings("Draft", listed.actions[4].subject.?);
-    const db = try Db.open(arena, path, true);
+    const db = try Db.open(io, arena, path, true);
     defer db.close();
     {
         const q = try db.prepare("SELECT payload FROM queue WHERE id=2", &.{});

@@ -2,6 +2,7 @@
 
 pub const mime = @import("mime.zig");
 pub const neverest = @import("neverest.zig");
+pub const native_neverest = @import("neverest_sync");
 pub const server = @import("server.zig");
 pub const sqlite = @import("sqlite.zig");
 pub const watcher = @import("watcher.zig");

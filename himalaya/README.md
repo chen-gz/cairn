@@ -21,7 +21,7 @@ zig build test
 
 ## Command line
 
-The CLI supports local pimdir account checks, mailbox and envelope lists, message reads, message add/send/move/copy/delete, flag changes, and queue inspection and cancellation. Use `--json` for machine-readable output. It reads `config.toml` and Cairn-generated `cairn.toml` under `$XDG_CONFIG_HOME/cairn/himalaya/` (default `~/.config/cairn/himalaya/`); repeat `-c` to specify configuration files explicitly. Cairn imports existing standalone Himalaya configuration on startup.
+The CLI supports local pimdir account checks, mailbox and envelope lists, message reads, message add/send/move/copy/delete, flag changes, and queue inspection and cancellation. Use `--json` for machine-readable output. It shares `config.toml` and Cairn-generated `cairn.toml` with Zig Neverest under `$XDG_CONFIG_HOME/cairn/himalaya/` (default `~/.config/cairn/himalaya/`); repeat `-c` to specify configuration files explicitly. Cairn privately imports legacy configuration on startup, including external Neverest settings.
 
 ```sh
 himalaya --json account list

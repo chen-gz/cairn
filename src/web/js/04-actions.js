@@ -172,8 +172,8 @@
   }
 
   function isTrashMailbox(name) {
-    const low = String(name || "").toLowerCase();
     const folder = state.mailboxes?.find(m => m.name === name);
+    const low = String(folder?.display_name || name || "").toLowerCase();
     return folder?.role === "trash" || low.includes("trash") || low.includes("deleted") || low === "bin" || low.endsWith("/bin");
   }
 
@@ -245,15 +245,18 @@
     }
   }
 
-  function getArchiveMailbox(accountName) {
+  function getArchiveMailbox(accountName, fromMailbox = null) {
     if (accountName === state.account && state.mailboxes.length > 0) {
-      const arch = state.mailboxes.find((b) => b.role === "archive" || b.name.toLowerCase() === "archive");
+      const origin = state.mailboxes.find((b) => b.name === fromMailbox);
+      const candidates = origin?.source ? state.mailboxes.filter((b) => b.source === origin.source) : state.mailboxes;
+      const arch = candidates.find((b) => b.role === "archive" || (b.display_name || b.name).toLowerCase() === "archive");
       if (arch) return arch.name;
-      const allMail = state.mailboxes.find((b) => {
-        const low = b.name.toLowerCase();
+      const allMail = candidates.find((b) => {
+        const low = (b.display_name || b.name).toLowerCase();
         return low === "[gmail]/all mail" || low === "all mail";
       });
       if (allMail) return allMail.name;
+      if (origin?.source && state.mailboxes.some((b) => b.source && b.source !== origin.source)) return null;
     }
     const low = String(accountName || "").toLowerCase();
     if (low === "gmail") return "[Gmail]/All Mail";
@@ -302,7 +305,7 @@
   async function archiveCurrentEmail(m) {
     const key = JSON.stringify([m.account, m.mailbox, m.id]);
     if (pendingMessageActions.has(key)) return;
-    const targetMailbox = getArchiveMailbox(m.account);
+    const targetMailbox = getArchiveMailbox(m.account, m.mailbox);
     if (!targetMailbox || m.mailbox === targetMailbox) {
       setStatus("Already in Archive");
       return;
@@ -481,11 +484,11 @@
     const reqAccount = state.account;
     const data = await api(`/accounts/${encodeURIComponent(reqAccount)}/mailboxes`);
     if (seq !== state.mailboxesReqSeq || state.account !== reqAccount) return;
-    const nextMailboxes = sortMailboxes((data.mailboxes || []).filter((m) => !isHiddenMailbox(m.name, reqAccount)));
+    const nextMailboxes = sortMailboxes((data.mailboxes || []).filter((m) => !isHiddenMailbox(m.display_name || m.name, reqAccount)));
     const prevSig = JSON.stringify([state.mailboxes, state.mailbox]);
     state.mailboxes = nextMailboxes;
     if (!state.mailboxes.some((m) => m.name === state.mailbox)) {
-      const inbox = state.mailboxes.find((m) => m.role === "inbox" || m.name.toUpperCase() === "INBOX") || state.mailboxes[0];
+      const inbox = state.mailboxes.find((m) => m.role === "inbox") || state.mailboxes.find((m) => (m.display_name || m.name).toUpperCase() === "INBOX") || state.mailboxes[0];
       state.mailbox = inbox ? inbox.name : "INBOX";
     }
     const nextSig = JSON.stringify([state.mailboxes, state.mailbox]);

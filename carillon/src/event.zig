@@ -6,7 +6,7 @@ pub const Event = struct {
     backend: config.Backend,
     mailbox: []const u8,
     kind: Kind,
-    method: enum { idle, poll } = .idle,
+    method: enum { idle } = .idle,
 };
 
 /// Event strings are valid for the duration of the callback. The caller

@@ -36,6 +36,19 @@ pub const Config = struct {
         return toml.decodeScalar(arena, self.raw(arena, account, key) orelse return null);
     }
 
+    /// A legacy source domain may be enabled by `true` or by its table.
+    /// A later config layer may also explicitly disable an earlier one.
+    pub fn tableEnabled(self: Config, arena: Allocator, account: []const u8, key: []const u8) bool {
+        var index = self.documents.len;
+        while (index > 0) {
+            index -= 1;
+            const document = self.documents[index];
+            if (toml.accountRawValue(arena, document, account, key)) |value| return !mem.eql(u8, value, "false");
+            if (toml.accountHasTable(arena, document, account, key)) return true;
+        }
+        return false;
+    }
+
     pub fn accountList(self: Config, arena: Allocator) ![]const Account {
         var names: std.ArrayList([]const u8) = .empty;
         for (self.documents) |document| {
@@ -53,7 +66,7 @@ pub const Config = struct {
             account.* = .{
                 .name = name,
                 .default = mem.eql(u8, self.raw(arena, name, "default") orelse "false", "true"),
-                .backends = if (self.string(arena, name, "pimdir.root") != null) &.{"pimdir"} else &.{},
+                .backends = if (self.string(arena, name, "pimdir.root") != null or self.string(arena, name, "store.root") != null) &.{"pimdir"} else &.{},
             };
         }
         return accounts;
@@ -73,10 +86,29 @@ pub const Config = struct {
         return selected orelse if (accounts.len == 1) accounts[0].name else error.AccountNotFound;
     }
 
-    pub fn client(self: Config, arena: Allocator, io: Io, name: []const u8) !Client {
-        const root = try expandHome(arena, self.string(arena, name, "pimdir.root") orelse return error.InvalidConfig, self.home);
+    /// The native producer and sync owner use the same resolved store path.
+    /// Accept the legacy owner spelling while detecting inconsistent roots.
+    pub fn storeRoot(self: Config, arena: Allocator, name: []const u8) ![]const u8 {
+        const producer_root = self.string(arena, name, "pimdir.root");
+        const owner_root = self.string(arena, name, "store.root");
+        const root = try expandHome(arena, producer_root orelse owner_root orelse return error.InvalidConfig, self.home);
         if (!std.fs.path.isAbsolute(root)) return error.InvalidConfig;
+        if (producer_root != null and owner_root != null) {
+            const other = try expandHome(arena, owner_root.?, self.home);
+            if (!mem.eql(u8, root, other)) return error.StoreConfigMismatch;
+        }
+        return root;
+    }
+
+    pub fn storeAccount(self: Config, arena: Allocator, name: []const u8) ![]const u8 {
         const account = self.string(arena, name, "pimdir.account") orelse name;
+        if (account.len == 0 or mem.findScalar(u8, account, 0) != null) return error.InvalidConfig;
+        return account;
+    }
+
+    pub fn client(self: Config, arena: Allocator, io: Io, name: []const u8) !Client {
+        const root = try self.storeRoot(arena, name);
+        const account = try self.storeAccount(arena, name);
         const copy = self.raw(arena, name, "message.send.save-copy") orelse "true";
         var client_value: Client = .{ .io = io, .root = root, .account = account, .save_copy = if (mem.eql(u8, copy, "false")) null else if (mem.eql(u8, copy, "true")) "sent" else toml.decodeScalar(arena, copy) orelse return error.InvalidConfig };
         inline for (comptime std.meta.fieldNames(@TypeOf(client_value.aliases))) |field| {

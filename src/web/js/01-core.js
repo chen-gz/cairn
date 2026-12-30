@@ -196,9 +196,18 @@
 
   function formatMailboxName(raw, role = null) {
     const s = String(raw || "");
+    const mailbox = state.mailboxes.find((b) => b.name === s && b.display_name);
+    if (mailbox) return formatMailboxLabel(mailbox);
     const stripped = s.startsWith("[Gmail]/") ? s.slice("[Gmail]/".length) : s;
     const mapped = MAILBOX_LABELS[stripped.toLowerCase()];
     return mapped || MAILBOX_LABELS[role] || stripped;
+  }
+
+  function formatMailboxLabel(mailbox) {
+    const raw = mailbox.display_name || mailbox.name;
+    const stripped = raw.startsWith("[Gmail]/") ? raw.slice("[Gmail]/".length) : raw;
+    const label = MAILBOX_LABELS[stripped.toLowerCase()] || MAILBOX_LABELS[mailbox.role] || stripped;
+    return mailbox.display_name && mailbox.source ? `${label} (${mailbox.source})` : label;
   }
 
   function isHiddenMailbox(name, accountName) {
@@ -209,8 +218,8 @@
 
   function sortMailboxes(list) {
     return list.slice().sort((a, b) => {
-      const la = formatMailboxName(a.name, a.role);
-      const lb = formatMailboxName(b.name, b.role);
+      const la = formatMailboxLabel(a);
+      const lb = formatMailboxLabel(b);
       const ra = MAILBOX_ORDER[la] ?? 99;
       const rb = MAILBOX_ORDER[lb] ?? 99;
       if (ra !== rb) return ra - rb;
@@ -260,7 +269,7 @@
       const btn = document.createElement("button");
       btn.className = "nav-item" + (!state.unifiedInbox && mb.name === state.mailbox ? " active" : "");
       btn.title = mb.name;
-      btn.innerHTML = `<span class="nav-name">${esc(formatMailboxName(mb.name, mb.role))}</span>` +
+      btn.innerHTML = `<span class="nav-name">${esc(formatMailboxLabel(mb))}</span>` +
         `<span class="badge${mb.unread > 0 ? " unread" : ""}">${mb.unread > 0 ? mb.unread : mb.total}</span>`;
       btn.onclick = () => selectMailbox(mb.name);
       el.appendChild(btn);
@@ -312,7 +321,7 @@
       const wrap = document.createElement("div");
       wrap.className = "email-swipe-wrap";
 
-      const archiveTarget = getArchiveMailbox(m.account);
+      const archiveTarget = getArchiveMailbox(m.account, m.mailbox);
       const canArchive = Boolean(archiveTarget) && archiveTarget !== m.mailbox;
       const rightBg = document.createElement("div");
       rightBg.className = "email-swipe-bg email-swipe-bg-right" + (canArchive ? "" : " read-toggle");

@@ -80,6 +80,7 @@ const Credentials = struct {
     imap_user: []const u8,
     password_command: ?[]const u8 = null,
     oauth_command: ?[]const u8 = null,
+    outlook_imap_command: ?[]const u8 = null,
     outlook_folders: ?cairn_config.OutlookFolders = null,
 };
 
@@ -159,6 +160,13 @@ fn definitionCredentials(arena: Allocator, store: neverest.Store, definition: ca
         if (command.len == 0 or command.len > 4096) return error.SetupConfigInvalid;
         break :blk command;
     } else if (definition.oauth) try oauth.command(arena, store.io, definition.provider, definition.email) else null;
+    if (definition.outlook_imap_token_command != null and definition.provider != .outlook) return error.SetupConfigInvalid;
+    if (definition.provider == .outlook) {
+        auth.outlook_imap_command = if (definition.outlook_imap_token_command) |command| blk: {
+            if (command.len == 0 or command.len > 4096) return error.SetupConfigInvalid;
+            break :blk command;
+        } else if (definition.oauth) try oauth.outlookImapCommand(arena, store.io, definition.email) else null;
+    }
     auth.outlook_folders = definition.outlook_folders;
     if (definition.provider == .outlook and definition.oauth and auth.outlook_folders == null) {
         const root = try cairn_config.directory(arena, store.home_dir, store.xdg_config_home);
@@ -201,7 +209,7 @@ fn settings(provider: Provider) Settings {
             .archive = "Archive",
         },
         .outlook => .{
-            .imap_server = "",
+            .imap_server = "imaps://outlook.office365.com:993",
             .smtp_server = "",
             .smtp_starttls = false,
             .save_sent = false,
@@ -218,18 +226,16 @@ fn quoted(arena: Allocator, value: []const u8) ![]u8 {
     return std.json.Stringify.valueAlloc(arena, value, .{});
 }
 
-fn neverestSection(arena: Allocator, provider: Provider, auth: Credentials, root: []const u8) ![]u8 {
+fn syncSourceFields(arena: Allocator, provider: Provider, auth: Credentials) ![]u8 {
     if (provider == .outlook) {
         const command = auth.oauth_command orelse return error.SetupConfigInvalid;
-        return std.fmt.allocPrint(arena, "[accounts.{s}]\nstore.root = {s}\nmsgraph.user-id = \"me\"\nmsgraph.auth.token.command = {s}\nmsgraph.mail = true\n", .{ try quoted(arena, auth.account), try quoted(arena, root), try quoted(arena, command) });
+        return std.fmt.allocPrint(arena, "msgraph.user-id = \"me\"\nmsgraph.auth.token.command = {s}\nmsgraph.mail = true\n", .{try quoted(arena, command)});
     }
     const s = settings(provider);
     const command = auth.password_command orelse auth.oauth_command orelse return error.SetupConfigInvalid;
     const mechanism: []const u8 = if (auth.password_command != null) "plain" else "xoauth2";
     const secret_key: []const u8 = if (auth.password_command != null) "password" else "token";
     return std.fmt.allocPrint(arena,
-        \\[accounts.{s}]
-        \\store.root = {s}
         \\imap.server = {s}
         \\imap.sasl.{s}.username = {s}
         \\imap.sasl.{s}.{s}.command = {s}
@@ -239,7 +245,6 @@ fn neverestSection(arena: Allocator, provider: Provider, auth: Credentials, root
         \\smtp.sasl.{s}.{s}.command = {s}
         \\
     , .{
-        try quoted(arena, auth.account),   try quoted(arena, root),
         try quoted(arena, s.imap_server),  mechanism,
         try quoted(arena, auth.imap_user), mechanism,
         secret_key,                        try quoted(arena, command),
@@ -334,28 +339,18 @@ fn himalayaSection(arena: Allocator, provider: Provider, auth: Credentials, root
         try mailboxAlias(arena, provider, auth.account, folders.trash),
         try mailboxAlias(arena, provider, auth.account, folders.archive),
     }));
+    try out.appendSlice(arena, try syncSourceFields(arena, provider, auth));
     return out.items;
 }
 
 fn carillonSection(arena: Allocator, provider: Provider, auth: Credentials, first: bool) ![]u8 {
-    if (provider == .outlook) {
-        const command = auth.oauth_command orelse return error.SetupConfigInvalid;
-        return std.fmt.allocPrint(arena,
-            \\[accounts.{s}]
-            \\default = {s}
-            \\msgraph.user-id = "me"
-            \\msgraph.mailbox = "inbox"
-            \\msgraph.auth.token.command = {s}
-            \\msgraph.watch.poll.interval = 60
-            \\
-        , .{
-            try quoted(arena, auth.account),
-            if (first) "true" else "false",
-            try quoted(arena, command),
-        });
-    }
     const s = settings(provider);
-    const command = auth.password_command orelse auth.oauth_command orelse return error.SetupConfigInvalid;
+    // The Graph token is scoped to Graph. An externally configured Outlook
+    // account without an IMAP credential remains usable for manual sync.
+    const command = if (provider == .outlook)
+        auth.outlook_imap_command orelse return arena.dupe(u8, "")
+    else
+        auth.password_command orelse auth.oauth_command orelse return error.SetupConfigInvalid;
     const mechanism: []const u8 = if (auth.password_command != null) "plain" else "xoauth2";
     const secret_key: []const u8 = if (auth.password_command != null) "password" else "token";
     return std.fmt.allocPrint(arena,
@@ -379,15 +374,13 @@ fn carillonSection(arena: Allocator, provider: Provider, auth: Credentials, firs
     });
 }
 
-const Generated = struct { neverest: []const u8, himalaya: []const u8, carillon: []const u8 };
+const Generated = struct { himalaya: []const u8, carillon: []const u8 };
 
 fn generate(arena: Allocator, store: neverest.Store, accounts: []const cairn_config.Account, no_base: bool) !Generated {
     _ = try Io.Dir.cwd().createDirPathStatus(store.io, store.store_root, private_dir);
     const root = try Io.Dir.cwd().realPathFileAlloc(store.io, store.store_root, arena);
-    var nv: std.ArrayList(u8) = .empty;
     var hi: std.ArrayList(u8) = .empty;
     var ca: std.ArrayList(u8) = .empty;
-    try nv.appendSlice(arena, generated_header);
     try hi.appendSlice(arena, generated_header);
     try ca.appendSlice(arena, generated_header);
     var has_default = false;
@@ -397,52 +390,28 @@ fn generate(arena: Allocator, store: neverest.Store, accounts: []const cairn_con
     for (accounts, 0..) |account, i| {
         const is_default = account.default or (no_base and !has_default and i == 0);
         const auth = try definitionCredentials(arena, store, account);
-        try nv.append(arena, '\n');
-        try nv.appendSlice(arena, try neverestSection(arena, account.provider, auth, root));
-        try appendPimSources(arena, &nv, account, auth);
         try hi.append(arena, '\n');
         try hi.appendSlice(arena, try himalayaSection(arena, account.provider, auth, root, is_default));
+        try appendPimSources(arena, &hi, account, auth);
         try ca.append(arena, '\n');
         try ca.appendSlice(arena, try carillonSection(arena, account.provider, auth, is_default));
     }
-    return .{ .neverest = nv.items, .himalaya = hi.items, .carillon = ca.items };
+    return .{ .himalaya = hi.items, .carillon = ca.items };
 }
 
-fn runCommand(arena: Allocator, store: neverest.Store, binary: []const u8, files: config.Files, args: []const []const u8) !std.process.RunResult {
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ binary, "--json", "--log-level", "off" });
-    try files.appendArgs(arena, &argv);
-    try argv.appendSlice(arena, args);
-    return std.process.run(arena, store.io, .{
-        .argv = argv.items,
-        .stdout_limit = .limited(1024 * 1024),
-        .stderr_limit = .limited(1024 * 1024),
-        .timeout = .{ .duration = .{ .raw = .fromSeconds(90), .clock = .awake } },
-    });
-}
-
-fn exitCode(result: std.process.RunResult) u8 {
-    return switch (result.term) {
-        .exited => |code| code,
-        else => 255,
-    };
-}
-
-fn accountNames(arena: Allocator, store: neverest.Store, binary: []const u8, files: config.Files) !AccountList {
-    if (files.base == null and files.managed == null) return .{ .accounts = &.{} };
-    const result = runCommand(arena, store, binary, files, &.{ "account", "list" }) catch return error.SetupConfigInvalid;
-    if (exitCode(result) != 0) return error.SetupConfigInvalid;
-    return std.json.parseFromSliceLeaky(AccountList, arena, result.stdout, .{ .ignore_unknown_fields = true }) catch return error.SetupConfigInvalid;
-}
-
-fn himalayaAccountNames(arena: Allocator, store: neverest.Store, files: config.Files) !AccountList {
-    if (files.base == null and files.managed == null) return .{ .accounts = &.{} };
+fn accountNames(arena: Allocator, store: neverest.Store, files: config.Files) !AccountList {
+    if (files.empty()) return .{ .accounts = &.{} };
     const native_config = try store.himalayaConfig(arena, files);
     const accounts = try native_config.accountList(arena);
     const names = try arena.alloc(AccountName, accounts.len);
     for (accounts, names) |account, *name| name.* = .{ .name = account.name };
     return .{ .accounts = names };
 }
+
+const AccountOperations = struct {
+    check: *const fn (neverest.Store, Allocator, config.Files, []const u8) anyerror!void = neverest.Store.checkAccount,
+    declare: *const fn (neverest.Store, Allocator, config.Files, []const u8) anyerror!void = neverest.Store.declareAccount,
+};
 
 fn hasAccount(list: AccountList, name: []const u8) bool {
     for (list.accounts) |account| {
@@ -526,21 +495,21 @@ fn accountSource(loaded: ?cairn_config.Loaded, account_name: []const u8) []const
 }
 
 pub fn status(arena: Allocator, store: neverest.Store) !Status {
-    const nv_files = try store.configFiles(arena, "neverest");
-    const hi_files = try store.configFiles(arena, "himalaya");
-    const nv = try accountNames(arena, store, store.neverest_bin, nv_files);
-    const hi = try himalayaAccountNames(arena, store, hi_files);
+    const files = try store.configFiles(arena, "himalaya");
+    const shared = try store.himalayaConfig(arena, files);
+    const configured = try accountNames(arena, store, files);
     const local = try store.listAccounts(arena);
     const loaded = cairn_config.load(arena, store.io, store.home_dir, store.xdg_config_home) catch null;
     var pending: std.ArrayList([]const u8) = .empty;
     var accounts: std.ArrayList(CredentialInfo) = .empty;
     const platform_store = credential_store.platformStoreName();
     const can_platform_update = !std.mem.eql(u8, platform_store, "unsupported");
-    for (nv.accounts) |account| {
-        if (hasAccount(hi, account.name) and !hasMailbox(local, account.name))
+    for (configured.accounts) |account| {
+        const mail_enabled = try neverest.native.mailEnabled(shared, arena, account.name);
+        if (mail_enabled and !hasMailbox(local, account.name))
             try pending.append(arena, account.name);
         const src = accountSource(loaded, account.name);
-        var info: CredentialInfo = switch (resolveAccountCredential(arena, store, nv_files, account.name)) {
+        var info: CredentialInfo = switch (resolveAccountCredential(arena, store, files, account.name)) {
             .keyring => .{
                 .name = account.name,
                 .store = platform_store,
@@ -551,14 +520,14 @@ pub fn status(arena: Allocator, store: neverest.Store) !Status {
             .command => .{ .name = account.name, .store = "command", .source = src, .can_update_password = false },
             .unknown => .{ .name = account.name, .store = "unknown", .source = src, .can_update_password = false },
         };
+        info.sync_contacts = try neverest.native.contactsEnabled(shared, arena, account.name);
+        info.sync_calendar = try neverest.native.calendarEnabled(shared, arena, account.name);
         if (loaded) |definitions| {
             for (try cairn_config.merge(arena, definitions)) |definition| {
                 if (!std.ascii.eqlIgnoreCase(definition.name, account.name)) continue;
                 info.provider = definition.provider;
                 info.email = definition.email;
                 info.oauth = definition.oauth or definition.oauth_token_command != null;
-                info.sync_contacts = definition.sync_contacts;
-                info.sync_calendar = definition.sync_calendar;
                 if (info.oauth and !info.can_update_password) info.store = "oauth";
                 break;
             }
@@ -572,22 +541,23 @@ pub fn status(arena: Allocator, store: neverest.Store) !Status {
 /// the user to re-enter the password.
 pub fn checkAccount(arena: Allocator, store: neverest.Store, account_name: []const u8) !CheckResult {
     if (account_name.len == 0) return error.AccountNotFound;
-    if (store.sync_running) |running| {
-        if (running.swap(true, .acq_rel)) return error.SyncInProgress;
-    }
-    defer if (store.sync_running) |running| running.store(false, .release);
-    if (store.write_mutex) |mutex| mutex.lockUncancelable(store.io);
+    try store.beginSync();
+    defer store.endSync();
+    if (store.write_mutex) |mutex| try mutex.lock(store.io);
     defer if (store.write_mutex) |mutex| mutex.unlock(store.io);
     const lock = try setupLock(arena, store);
     defer lock.close(store.io);
 
-    const nv_files = try store.configFiles(arena, "neverest");
-    const nv_accounts = try accountNames(arena, store, store.neverest_bin, nv_files);
-    const canonical = findAccountName(nv_accounts, account_name) orelse return error.AccountNotFound;
+    const files = try store.configFiles(arena, "himalaya");
+    const configured = try accountNames(arena, store, files);
+    const canonical = findAccountName(configured, account_name) orelse return error.AccountNotFound;
 
     const verified = blk: {
-        const check = runCommand(arena, store, store.neverest_bin, nv_files, &.{ "-a", canonical, "account", "check" }) catch break :blk false;
-        break :blk exitCode(check) == 0;
+        store.checkAccount(arena, files, canonical) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => break :blk false,
+        };
+        break :blk true;
     };
     return .{ .account = canonical, .verified = verified };
 }
@@ -595,7 +565,7 @@ pub fn checkAccount(arena: Allocator, store: neverest.Store, account_name: []con
 /// Update an account's app password directly in macOS Keychain or Linux Secret
 /// Service. Never writes plaintext password files.
 pub fn updatePassword(arena: Allocator, store: neverest.Store, account_name: []const u8, req: PasswordRequest) !PasswordResult {
-    return updatePasswordWith(arena, store, account_name, req, true);
+    return updatePasswordWith(arena, store, account_name, req, true, .{});
 }
 
 fn updatePasswordWith(
@@ -604,28 +574,27 @@ fn updatePasswordWith(
     account_name: []const u8,
     req: PasswordRequest,
     use_platform_store: bool,
+    network: AccountOperations,
 ) !PasswordResult {
     if (account_name.len == 0) return error.AccountNotFound;
-    if (store.sync_running) |running| {
-        if (running.swap(true, .acq_rel)) return error.SyncInProgress;
-    }
-    defer if (store.sync_running) |running| running.store(false, .release);
-    if (store.write_mutex) |mutex| mutex.lockUncancelable(store.io);
+    try store.beginSync();
+    defer store.endSync();
+    if (store.write_mutex) |mutex| try mutex.lock(store.io);
     defer if (store.write_mutex) |mutex| mutex.unlock(store.io);
     const lock = try setupLock(arena, store);
     defer lock.close(store.io);
 
-    const nv_files = try store.configFiles(arena, "neverest");
-    const nv_accounts = try accountNames(arena, store, store.neverest_bin, nv_files);
-    const canonical = findAccountName(nv_accounts, account_name) orelse return error.AccountNotFound;
+    const files = try store.configFiles(arena, "himalaya");
+    const configured = try accountNames(arena, store, files);
+    const canonical = findAccountName(configured, account_name) orelse return error.AccountNotFound;
 
-    const cred = resolveAccountCredential(arena, store, nv_files, canonical);
+    const cred = resolveAccountCredential(arena, store, files, canonical);
     const reference = switch (cred) {
         .keyring => |ref| ref,
         else => return error.PasswordUpdateUnsupported,
     };
 
-    const imap_server = (store.configValue(arena, nv_files, canonical, "imap", "server") catch null) orelse "";
+    const imap_server = (store.configValue(arena, files, canonical, "imap", "server") catch null) orelse "";
     const provider: ?Provider = if (std.mem.find(u8, imap_server, "gmail") != null or std.ascii.eqlIgnoreCase(canonical, "gmail"))
         .gmail
     else
@@ -636,10 +605,12 @@ fn updatePasswordWith(
         try credential_store.updateKeyring(arena, store.io, reference, password);
     }
 
-    // Verify with Neverest without logging CLI output, which might contain details.
     const verified = blk: {
-        const check = runCommand(arena, store, store.neverest_bin, nv_files, &.{ "-a", canonical, "account", "check" }) catch break :blk false;
-        break :blk exitCode(check) == 0;
+        network.check(store, arena, files, canonical) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => break :blk false,
+        };
+        break :blk true;
     };
     return .{
         .account = canonical,
@@ -722,15 +693,10 @@ const Staged = struct {
     }
 };
 
-fn commitTriple(arena: Allocator, io: Io, nv: *Staged, hi: *Staged, ca: *Staged) !void {
-    if (!nv.unchanged()) try nv.commit(arena, io);
-    if (!hi.unchanged()) hi.commit(arena, io) catch |err| {
-        if (nv.committed) nv.rollback(arena, io) catch return error.SetupConfigConflict;
-        return err;
-    };
+fn commitPair(arena: Allocator, io: Io, hi: *Staged, ca: *Staged) !void {
+    if (!hi.unchanged()) try hi.commit(arena, io);
     if (!ca.unchanged()) ca.commit(arena, io) catch |err| {
         if (hi.committed) hi.rollback(arena, io) catch return error.SetupConfigConflict;
-        if (nv.committed) nv.rollback(arena, io) catch return error.SetupConfigConflict;
         return err;
     };
 }
@@ -743,28 +709,24 @@ pub fn materialize(arena: Allocator, store: neverest.Store) ![]const cairn_confi
     defer lock.close(store.io);
     try config.migrateNative(arena, store.io, store.home_dir, store.xdg_config_home, "himalaya");
     try config.migrateNative(arena, store.io, store.home_dir, store.xdg_config_home, "carillon");
+    try config.migrateOwner(arena, store.io, store.home_dir, store.xdg_config_home, initial.declared != null or initial.local != null);
     if (initial.declared == null and initial.local == null) return &.{};
     const loaded = try cairn_config.load(arena, store.io, store.home_dir, store.xdg_config_home);
     const accounts = try cairn_config.merge(arena, loaded);
-    const nv_files = try store.configFiles(arena, "neverest");
     const hi_files = try store.configFiles(arena, "himalaya");
     const ca_files = try store.configFiles(arena, "carillon");
-    const generated = try generate(arena, store, accounts, hi_files.base == null);
-    var nv_stage = try Staged.create(arena, store.io, nv_files.destination, generated.neverest);
-    defer nv_stage.cleanup(store.io);
+    const generated = try generate(arena, store, accounts, hi_files.base == null and hi_files.imported_base == null and hi_files.imported_managed == null);
     var hi_stage = try Staged.create(arena, store.io, hi_files.destination, generated.himalaya);
     defer hi_stage.cleanup(store.io);
     var ca_stage = try Staged.create(arena, store.io, ca_files.destination, generated.carillon);
     defer ca_stage.cleanup(store.io);
-    try nv_stage.ensureGenerated();
     try hi_stage.ensureGenerated();
     try ca_stage.ensureGenerated();
-    const nv = try accountNames(arena, store, store.neverest_bin, nv_files.withStaged(nv_stage.path));
-    const hi = try himalayaAccountNames(arena, store, hi_files.withStaged(hi_stage.path));
+    const hi = try accountNames(arena, store, hi_files.withStaged(hi_stage.path));
     for (accounts) |account| {
-        if (!hasAccount(nv, account.name) or !hasAccount(hi, account.name)) return error.SetupConfigInvalid;
+        if (!hasAccount(hi, account.name)) return error.SetupConfigInvalid;
     }
-    try commitTriple(arena, store.io, &nv_stage, &hi_stage, &ca_stage);
+    try commitPair(arena, store.io, &hi_stage, &ca_stage);
     // Startup initialization is for explicitly declared accounts; locally
     // created accounts that fail initialization can be retried in the UI.
     return if (loaded.declared) |declared| declared.accounts else &.{};
@@ -780,7 +742,7 @@ fn setupLock(arena: Allocator, store: neverest.Store) !Io.File {
         .lock = .exclusive,
         .lock_nonblocking = true,
     }) catch |err| switch (err) {
-        error.WouldBlock => return error.SyncInProgress,
+        error.WouldBlock => return error.SetupLockBusy,
         else => return err,
     };
     return file;
@@ -788,7 +750,7 @@ fn setupLock(arena: Allocator, store: neverest.Store) !Io.File {
 
 pub fn add(arena: Allocator, store: neverest.Store, req: Request) !Result {
     if (req.oauth) return error.OAuthAuthorizationRequired;
-    return runSetup(arena, store, .{ .add = req }, .platform);
+    return runSetup(arena, store, .{ .add = req }, .platform, .{});
 }
 
 pub fn addOAuth(arena: Allocator, store: neverest.Store, req: oauth.Request, folders: ?cairn_config.OutlookFolders) !Result {
@@ -799,36 +761,34 @@ pub fn addOAuth(arena: Allocator, store: neverest.Store, req: oauth.Request, fol
         .outlook_folders = folders,
         .sync_contacts = req.sync_contacts,
         .sync_calendar = req.sync_calendar,
-    } }, .platform);
+    } }, .platform, .{});
 }
 
 pub fn initialize(arena: Allocator, store: neverest.Store, account: []const u8) !Result {
-    return runSetup(arena, store, .{ .initialize = account }, .platform);
+    return runSetup(arena, store, .{ .initialize = account }, .platform, .{});
 }
 
-fn runSetup(arena: Allocator, store: neverest.Store, op: Operation, credential_mode: credential_store.Mode) !Result {
-    if (store.sync_running) |running| {
-        if (running.swap(true, .acq_rel)) return error.SyncInProgress;
-    }
-    defer if (store.sync_running) |running| running.store(false, .release);
-    if (store.write_mutex) |mutex| mutex.lockUncancelable(store.io);
+fn runSetup(arena: Allocator, store: neverest.Store, op: Operation, credential_mode: credential_store.Mode, network: AccountOperations) !Result {
+    try store.beginSync();
+    defer store.endSync();
+    if (store.write_mutex) |mutex| try mutex.lock(store.io);
     defer if (store.write_mutex) |mutex| mutex.unlock(store.io);
     const lock = try setupLock(arena, store);
     defer lock.close(store.io);
     try config.migrateNative(arena, store.io, store.home_dir, store.xdg_config_home, "himalaya");
     try config.migrateNative(arena, store.io, store.home_dir, store.xdg_config_home, "carillon");
 
-    var nv_files = try store.configFiles(arena, "neverest");
-    var hi_files = try store.configFiles(arena, "himalaya");
-    const nv_accounts = try accountNames(arena, store, store.neverest_bin, nv_files);
-    const hi_accounts = try himalayaAccountNames(arena, store, hi_files);
+    const initial = try cairn_config.load(arena, store.io, store.home_dir, store.xdg_config_home);
+    try config.migrateOwner(arena, store.io, store.home_dir, store.xdg_config_home, initial.declared != null or initial.local != null);
+    var files = try store.configFiles(arena, "himalaya");
+    const configured = try accountNames(arena, store, files);
     const before = try store.listAccounts(arena);
-    var first_account = before.len == 0 and nv_accounts.accounts.len == 0 and hi_accounts.accounts.len == 0;
+    var first_account = before.len == 0 and configured.accounts.len == 0;
     _ = try Io.Dir.cwd().createDirPathStatus(store.io, store.store_root, private_dir);
     const account = switch (op) {
         .add => |req| blk: {
             const auth = try credentials(arena, req);
-            const loaded = try cairn_config.load(arena, store.io, store.home_dir, store.xdg_config_home);
+            const loaded = initial;
             if (req.oauth) {
                 if (loaded.declared) |declared| {
                     for (declared.accounts) |existing| {
@@ -848,11 +808,11 @@ fn runSetup(arena: Allocator, store: neverest.Store, op: Operation, credential_m
                 break;
             };
             if (existing_index == null) {
-                if (hasAccount(nv_accounts, auth.account) or hasAccount(hi_accounts, auth.account) or hasMailbox(before, auth.account))
+                if (hasAccount(configured, auth.account) or hasMailbox(before, auth.account))
                     return error.AccountAlreadyConfigured;
-                for (nv_accounts.accounts) |existing| {
-                    const username = (try store.configValue(arena, nv_files, existing.name, "smtp.sasl.plain", "username")) orelse
-                        (try store.configValue(arena, nv_files, existing.name, "smtp.sasl.xoauth2", "username")) orelse continue;
+                for (configured.accounts) |existing| {
+                    const username = (try store.configValue(arena, files, existing.name, "smtp.sasl.plain", "username")) orelse
+                        (try store.configValue(arena, files, existing.name, "smtp.sasl.xoauth2", "username")) orelse continue;
                     if (std.ascii.eqlIgnoreCase(username, auth.email)) return error.AccountAlreadyConfigured;
                 }
             }
@@ -861,7 +821,7 @@ fn runSetup(arena: Allocator, store: neverest.Store, op: Operation, credential_m
                 .provider = req.provider,
                 .email = auth.email,
                 .from_email = auth.sender,
-                .default = hi_accounts.accounts.len == 0,
+                .default = configured.accounts.len == 0,
             };
             definition.sync_contacts = definition.sync_contacts or req.sync_contacts;
             definition.sync_calendar = definition.sync_calendar or req.sync_calendar;
@@ -889,75 +849,58 @@ fn runSetup(arena: Allocator, store: neverest.Store, op: Operation, credential_m
             next.local = loaded.local orelse .{};
             next.local.?.accounts = next_local;
             const all = try cairn_config.merge(arena, next);
-            const generated = try generate(arena, store, all, hi_files.base == null);
+            const generated = try generate(arena, store, all, files.base == null and files.imported_base == null and files.imported_managed == null);
             const ca_files = try store.configFiles(arena, "carillon");
-            var nv_stage = try Staged.create(arena, store.io, nv_files.destination, generated.neverest);
-            defer nv_stage.cleanup(store.io);
-            var hi_stage = try Staged.create(arena, store.io, hi_files.destination, generated.himalaya);
+            var hi_stage = try Staged.create(arena, store.io, files.destination, generated.himalaya);
             defer hi_stage.cleanup(store.io);
             var ca_stage = try Staged.create(arena, store.io, ca_files.destination, generated.carillon);
             defer ca_stage.cleanup(store.io);
-            try nv_stage.ensureGenerated();
             try hi_stage.ensureGenerated();
             try ca_stage.ensureGenerated();
             var local_stage = try Staged.create(arena, store.io, loaded.local_path, try std.json.Stringify.valueAlloc(arena, next.local.?, .{ .whitespace = .indent_2 }));
             defer local_stage.cleanup(store.io);
-            const nv_staged = nv_files.withStaged(nv_stage.path);
-            const hi_staged = hi_files.withStaged(hi_stage.path);
-            const nv_check = try accountNames(arena, store, store.neverest_bin, nv_staged);
-            const hi_check = try himalayaAccountNames(arena, store, hi_staged);
-            if (!hasAccount(nv_check, definition.name) or !hasAccount(hi_check, definition.name)) return error.SetupConfigInvalid;
-            // Authenticate before persisting either config. Do not log or
-            // return the CLI's output, which may contain credential details.
-            const check = runCommand(arena, store, store.neverest_bin, nv_staged, &.{ "-a", definition.name, "account", "check" }) catch return error.SetupConnectionFailed;
-            if (exitCode(check) != 0) return error.SetupConnectionFailed;
+            const staged = files.withStaged(hi_stage.path);
+            const check = try accountNames(arena, store, staged);
+            if (!hasAccount(check, definition.name)) return error.SetupConfigInvalid;
+            // Authenticate against the staged shared configuration before
+            // persisting the account definition or configuration overlays.
+            network.check(store, arena, staged, definition.name) catch |err| switch (err) {
+                error.Canceled => return err,
+                else => return error.SetupConnectionFailed,
+            };
             // Save the authoritative definition first so an interrupted
             // overlay update can be regenerated from it on the next launch.
             try local_stage.commit(arena, store.io);
             secret_saved = true;
-            try commitTriple(arena, store.io, &nv_stage, &hi_stage, &ca_stage);
-            nv_files = try store.configFiles(arena, "neverest");
-            hi_files = try store.configFiles(arena, "himalaya");
+            try commitPair(arena, store.io, &hi_stage, &ca_stage);
+            files = try store.configFiles(arena, "himalaya");
             break :blk definition.name;
         },
         .initialize => |name| blk: {
-            if (!hasAccount(nv_accounts, name) or !hasAccount(hi_accounts, name)) return error.SetupConfigInvalid;
-            first_account = before.len == 0 and nv_accounts.accounts.len == 1 and hi_accounts.accounts.len == 1;
+            if (!hasAccount(configured, name)) return error.SetupConfigInvalid;
+            first_account = before.len == 0 and configured.accounts.len == 1;
             break :blk name;
         },
     };
-    try store.validateStoreConfig(arena, nv_files, account, "neverest");
-    try store.validateStoreConfig(arena, hi_files, account, "himalaya");
-    return .{ .account = account, .ready = initializeAccount(arena, store, nv_files, hi_files, account), .first_account = first_account };
+    try store.validateStoreConfig(arena, files, account, "himalaya");
+    return .{ .account = account, .ready = try initializeAccount(arena, store, files, account, network), .first_account = first_account };
 }
 
-fn initializeAccount(arena: Allocator, store: neverest.Store, nv: config.Files, hi: config.Files, account: []const u8) bool {
-    const init = runCommand(arena, store, store.neverest_bin, nv, &.{ "-a", account, "init" }) catch |err| {
-        std.log.warn("account init failed for '{s}' during neverest init: {s}", .{ account, @errorName(err) });
-        return false;
-    };
-    const init_code = exitCode(init);
-    if (init_code != 0) {
-        std.log.warn("account init failed for '{s}' during neverest init (exit {d})", .{ account, init_code });
-        return false;
-    }
+fn initializeAccount(arena: Allocator, store: neverest.Store, files: config.Files, account: []const u8, network: AccountOperations) Io.Cancelable!bool {
     // Declare mailboxes without pulling or reconciling the account's messages.
-    const declared = runCommand(arena, store, store.neverest_bin, nv, &.{ "-a", account, "sync", "--declare-only" }) catch |err| {
-        std.log.warn("account init failed for '{s}' during neverest sync --declare-only: {s}", .{ account, @errorName(err) });
+    network.declare(store, arena, files, account) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
+        std.log.warn("account init failed for '{s}' during collection declaration: {s}", .{ account, @errorName(err) });
         return false;
     };
-    const declare_code = exitCode(declared);
-    if (declare_code != 0 and declare_code != 3) {
-        std.log.warn("account init failed for '{s}' during neverest sync --declare-only (exit {d})", .{ account, declare_code });
-        return false;
-    }
-    const native_config = store.himalayaConfig(arena, hi) catch return false;
+    const native_config = store.himalayaConfig(arena, files) catch return false;
     const native_client = native_config.client(arena, store.io, account) catch return false;
     native_client.check(arena) catch |err| {
         std.log.warn("account init failed for '{s}' during local store check: {s}", .{ account, @errorName(err) });
         return false;
     };
     const accounts = store.listAccounts(arena) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
         std.log.warn("account init failed for '{s}' while verifying local store: {s}", .{ account, @errorName(err) });
         return false;
     };
@@ -976,11 +919,10 @@ test "provider configuration separates iCloud login and sending identity" {
     auth.display_name = "Alice Example";
     auth.downloads_dir = "~/Downloads";
     auth.password_command = "test-credential-command";
-    const nv = try neverestSection(arena, .icloud, auth, "/tmp/mail");
     const hi = try himalayaSection(arena, .icloud, auth, "/tmp/mail", true);
     const ca = try carillonSection(arena, .icloud, auth, true);
-    try std.testing.expectEqualStrings("login", neverest.accountConfigValue(arena, nv, auth.account, "imap.sasl.plain", "username").?);
-    try std.testing.expectEqualStrings("login@icloud.com", neverest.accountConfigValue(arena, nv, auth.account, "smtp.sasl.plain", "username").?);
+    try std.testing.expectEqualStrings("login", neverest.accountConfigValue(arena, hi, auth.account, "imap.sasl.plain", "username").?);
+    try std.testing.expectEqualStrings("login@icloud.com", neverest.accountConfigValue(arena, hi, auth.account, "smtp.sasl.plain", "username").?);
     try std.testing.expectEqualStrings("Alice Example <alias@example.com>", neverest.parseFromFromToml(arena, hi, auth.account).?);
     try std.testing.expect(std.mem.find(u8, hi, "downloads-dir = \"~/Downloads\"") != null);
     try std.testing.expect(std.mem.find(u8, ca, "imap.mailbox = \"INBOX\"") != null);
@@ -993,15 +935,15 @@ test "provider configuration separates iCloud login and sending identity" {
     try std.testing.expect(std.mem.find(u8, ca, "test-credential-command") != null);
     try std.testing.expect(std.mem.find(u8, ca, "test-only") == null);
     try std.testing.expectEqualStrings(auth.account, neverest.accountConfigValue(arena, hi, auth.account, "pimdir", "account").?);
-    try std.testing.expect(std.mem.find(u8, nv, "smtp.starttls = true") != null);
-    try std.testing.expect(std.mem.find(u8, nv, "password.raw") == null);
-    try std.testing.expect(std.mem.find(u8, nv, "test-only") == null);
-    try std.testing.expectEqualStrings("test-credential-command", neverest.accountConfigValue(arena, nv, auth.account, "imap.sasl.plain", "password.command").?);
+    try std.testing.expect(std.mem.find(u8, hi, "smtp.starttls = true") != null);
+    try std.testing.expect(std.mem.find(u8, hi, "password.raw") == null);
+    try std.testing.expectEqualStrings("test-credential-command", neverest.accountConfigValue(arena, hi, auth.account, "imap.sasl.plain", "password.command").?);
     try std.testing.expect(std.mem.find(u8, hi, "Sent Messages") != null);
     try std.testing.expect(std.mem.find(u8, hi, "test-only") == null);
-    const gmail = try credentials(arena, .{ .provider = .gmail, .email = "test@gmail.com", .app_password = "abcd efgh ijkl mnop" });
+    var gmail = try credentials(arena, .{ .provider = .gmail, .email = "test@gmail.com", .app_password = "abcd efgh ijkl mnop" });
     try std.testing.expectEqualStrings("abcdefghijklmnop", gmail.password);
     try std.testing.expectEqualStrings(gmail.email, gmail.imap_user);
+    gmail.password_command = "test-credential-command";
     try std.testing.expect(std.mem.find(u8, try himalayaSection(arena, .gmail, gmail, "/tmp/mail", false), "message.send.save-copy = false") != null);
     try std.testing.expectError(error.InvalidEmail, credentials(arena, .{ .provider = .gmail, .email = "a\n@example.com", .app_password = "test" }));
 }
@@ -1030,15 +972,16 @@ test "Google OAuth keeps IMAP source IDs and Outlook uses Graph mail, contacts a
     const arena = arena_state.allocator();
     var google = try credentials(arena, .{ .provider = .gmail, .email = "fixture@gmail.com", .oauth = true });
     google.oauth_command = "fixture-token";
-    const nv_google = try neverestSection(arena, .gmail, google, "/tmp/mail");
+    const nv_google = try himalayaSection(arena, .gmail, google, "/tmp/mail", true);
     try std.testing.expect(memContains(nv_google, "imap.sasl.xoauth2.token.command = \"fixture-token\""));
     try std.testing.expect(memContains(nv_google, "smtp.sasl.xoauth2.token.command = \"fixture-token\""));
     try std.testing.expect(memContains(try carillonSection(arena, .gmail, google, true), "imap.sasl.xoauth2.token.command"));
     var outlook = try credentials(arena, .{ .provider = .outlook, .email = "fixture@outlook.com", .oauth = true });
     outlook.oauth_command = "fixture-token";
+    outlook.outlook_imap_command = "fixture-imap-token";
     outlook.outlook_folders = .{ .inbox = "收件箱", .sent = "已发送邮件" };
     var nv: std.ArrayList(u8) = .empty;
-    try nv.appendSlice(arena, try neverestSection(arena, .outlook, outlook, "/tmp/mail"));
+    try nv.appendSlice(arena, try himalayaSection(arena, .outlook, outlook, "/tmp/mail", true));
     try appendPimSources(arena, &nv, .{ .provider = .outlook, .name = outlook.account, .email = outlook.email, .oauth = true, .sync_contacts = true, .sync_calendar = true }, outlook);
     try std.testing.expect(memContains(nv.items, "msgraph.mail = true"));
     try std.testing.expect(memContains(nv.items, "msgraph.contact = true"));
@@ -1047,9 +990,26 @@ test "Google OAuth keeps IMAP source IDs and Outlook uses Graph mail, contacts a
     try std.testing.expect(memContains(hi, "fixture@outlook.com/msgraph-mail/收件箱"));
     try std.testing.expect(memContains(hi, "message.send.save-copy = false"));
     const ca_outlook = try carillonSection(arena, .outlook, outlook, true);
-    try std.testing.expect(memContains(ca_outlook, "msgraph.mailbox = \"inbox\""));
-    try std.testing.expect(memContains(ca_outlook, "msgraph.auth.token.command = \"fixture-token\""));
-    try std.testing.expect(memContains(ca_outlook, "msgraph.watch.poll.interval = 60"));
+    try std.testing.expect(memContains(ca_outlook, "imap.mailbox = \"INBOX\""));
+    try std.testing.expect(memContains(ca_outlook, "imap.server = \"imaps://outlook.office365.com:993\""));
+    try std.testing.expect(memContains(ca_outlook, "imap.sasl.xoauth2.token.command = \"fixture-imap-token\""));
+    try std.testing.expect(!memContains(ca_outlook, "msgraph"));
+    outlook.outlook_imap_command = null;
+    try std.testing.expectEqual(@as(usize, 0), (try carillonSection(arena, .outlook, outlook, true)).len);
+
+    const store: neverest.Store = .{ .io = std.testing.io, .store_root = "/unused" };
+    var definition: cairn_config.Account = .{ .name = "outlook", .provider = .outlook, .email = "fixture@outlook.com", .oauth = true, .outlook_folders = .{} };
+    const managed = try definitionCredentials(arena, store, definition);
+    try std.testing.expect(memContains(managed.oauth_command.?, "--oauth-token outlook "));
+    try std.testing.expect(memContains(managed.outlook_imap_command.?, "--oauth-token outlook-imap "));
+    definition.oauth = false;
+    definition.oauth_token_command = "external-graph";
+    definition.outlook_imap_token_command = "external-imap";
+    const external = try definitionCredentials(arena, store, definition);
+    try std.testing.expectEqualStrings("external-graph", external.oauth_command.?);
+    try std.testing.expectEqualStrings("external-imap", external.outlook_imap_command.?);
+    definition.outlook_imap_token_command = null;
+    try std.testing.expect((try definitionCredentials(arena, store, definition)).outlook_imap_command == null);
 }
 
 fn memContains(haystack: []const u8, needle: []const u8) bool {
@@ -1078,39 +1038,21 @@ test "declarative setup regenerates overlays and preserves existing configuratio
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "config/cairn/config.json", .data = declaration });
 
-    // This fixture handles config introspection locally. It never opens an
-    // IMAP or SMTP connection, even when setup calls account check or init.
-    const script =
-        \\#!/bin/sh
-        \\names=
-        \\list=no
-        \\check=no
-        \\fail=no
-        \\while [ "$#" -gt 0 ]; do
-        \\  case "$1" in
-        \\    -c) shift; names="$names $(sed -n 's/^\[accounts\.\(.*\)\]$/\1/p' "$1" | tr -d '"')" ;;
-        \\    list) list=yes ;;
-        \\    check) check=yes ;;
-        \\    fail@example.com) fail=yes ;;
-        \\  esac
-        \\  shift
-        \\done
-        \\if [ "$check:$fail" = yes:yes ]; then exit 4; fi
-        \\if [ "$list" = yes ]; then
-        \\  printf '{"accounts":['
-        \\  sep=
-        \\  for name in $(printf '%s\n' $names | sort -u); do
-        \\    printf '%s{"name":"%s"}' "$sep" "$name"; sep=,
-        \\  done
-        \\  printf ']}'
-        \\fi
-        \\exit 0
-        \\
-    ;
-    const mock = try tmp.dir.createFile(io, "mock-cli", .{ .permissions = .fromMode(0o700) });
-    try mock.writeStreamingAll(io, script);
-    mock.close(io);
-    const binary = try std.fs.path.join(arena, &.{ root, "mock-cli" });
+    // Simulate provider verification only. Configuration is read by the
+    // same native library as production, and no real account is contacted.
+    const network: AccountOperations = .{
+        .check = struct {
+            fn check(store: neverest.Store, a: Allocator, files: config.Files, account: []const u8) !void {
+                try store.validateStoreConfig(a, files, account, "himalaya");
+                const parsed = try store.himalayaConfig(a, files);
+                try std.testing.expect(parsed.string(a, account, "imap.server") != null);
+                if (std.mem.eql(u8, account, "fail@example.com")) return error.AuthenticationFailed;
+            }
+        }.check,
+        .declare = struct {
+            fn declare(_: neverest.Store, _: Allocator, _: config.Files, _: []const u8) !void {}
+        }.declare,
+    };
     const xdg = try std.fs.path.join(arena, &.{ root, "config" });
     const store_root = try std.fs.path.join(arena, &.{ root, "store" });
     const store: neverest.Store = .{
@@ -1118,7 +1060,6 @@ test "declarative setup regenerates overlays and preserves existing configuratio
         .store_root = store_root,
         .home_dir = root,
         .xdg_config_home = xdg,
-        .neverest_bin = binary,
     };
     const initialized = try materialize(arena, store);
     try std.testing.expectEqual(@as(usize, 2), initialized.len);
@@ -1126,8 +1067,12 @@ test "declarative setup regenerates overlays and preserves existing configuratio
     const hi = try store.configFiles(arena, "himalaya");
     const ca = try store.configFiles(arena, "carillon");
     try std.testing.expect(nv.base != null and nv.managed != null);
+    try std.testing.expectEqualStrings(nv.base.?, hi.base.?);
+    try std.testing.expectEqualStrings(nv.managed.?, hi.managed.?);
     try std.testing.expect(std.mem.endsWith(u8, hi.base.?, "/config/cairn/himalaya/config.toml"));
     try std.testing.expect(std.mem.endsWith(u8, hi.managed.?, "/config/cairn/himalaya/cairn.toml"));
+    const combined_account = try store.himalayaConfig(arena, hi);
+    try std.testing.expect(combined_account.string(arena, "gmail", "imap.server") != null);
     try std.testing.expect(std.mem.endsWith(u8, ca.managed.?, "/config/cairn/carillon/cairn.toml"));
     try std.testing.expectEqual(Io.File.Kind.sym_link, (try tmp.dir.statFile(io, "config/himalaya/config.toml", .{ .follow_symlinks = false })).kind);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "config/himalaya/cairn.toml", .{}));
@@ -1138,19 +1083,20 @@ test "declarative setup regenerates overlays and preserves existing configuratio
     try std.testing.expectEqualStrings("alias@example.com", try store.readFromHeader(arena, root, "icloud"));
     try store.validateStoreConfig(arena, nv, "icloud", "neverest");
     try store.validateStoreConfig(arena, hi, "icloud", "himalaya");
-    const old_inode = (try tmp.dir.statFile(io, "config/neverest/cairn.toml", .{})).inode;
+    const old_inode = (try tmp.dir.statFile(io, "config/cairn/himalaya/cairn.toml", .{})).inode;
     _ = try materialize(arena, store);
-    try std.testing.expectEqual(old_inode, (try tmp.dir.statFile(io, "config/neverest/cairn.toml", .{})).inode);
+    try std.testing.expectEqual(old_inode, (try tmp.dir.statFile(io, "config/cairn/himalaya/cairn.toml", .{})).inode);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "config/neverest/cairn.toml", .{}));
     try std.testing.expectEqual(Io.File.Kind.sym_link, (try tmp.dir.statFile(io, "config/neverest/config.toml", .{ .follow_symlinks = false })).kind);
     try std.testing.expectEqualStrings(legacy, try tmp.dir.readFileAlloc(io, "config/neverest/legacy.toml", arena, .limited(256)));
 
     // Failed provider authentication must not save a local definition.
-    try std.testing.expectError(error.SetupConnectionFailed, runSetup(arena, store, .{ .add = .{ .provider = .gmail, .email = "fail@example.com", .app_password = "test-only" } }, .private_file));
+    try std.testing.expectError(error.SetupConnectionFailed, runSetup(arena, store, .{ .add = .{ .provider = .gmail, .email = "fail@example.com", .app_password = "test-only" } }, .private_file, network));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "config/cairn/accounts.local.json", .{}));
 
-    // The fake CLI doesn't create real mailboxes. The account is saved and
+    // The fake provider doesn't create real mailboxes. The account is saved and
     // remains available to retry initialization rather than being duplicated.
-    const result = try runSetup(arena, store, .{ .add = .{ .provider = .gmail, .email = "new@example.com", .app_password = "private-test-password" } }, .private_file);
+    const result = try runSetup(arena, store, .{ .add = .{ .provider = .gmail, .email = "new@example.com", .app_password = "private-test-password" } }, .private_file, network);
     try std.testing.expectEqualStrings("new@example.com", result.account);
     try std.testing.expect(!result.ready);
     const definitions = try cairn_config.load(arena, io, root, xdg);
@@ -1161,7 +1107,7 @@ test "declarative setup regenerates overlays and preserves existing configuratio
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), (try Io.Dir.cwd().statFile(io, password_path, .{})).permissions.toMode() & 0o777);
     const local_json = try tmp.dir.readFileAlloc(io, "config/cairn/accounts.local.json", arena, .limited(4096));
     try std.testing.expect(std.mem.find(u8, local_json, "private-test-password") == null);
-    const generated_nv = try tmp.dir.readFileAlloc(io, "config/neverest/cairn.toml", arena, .limited(config.max_config_bytes));
+    const generated_nv = try tmp.dir.readFileAlloc(io, "config/cairn/himalaya/cairn.toml", arena, .limited(config.max_config_bytes));
     try std.testing.expect(std.mem.find(u8, generated_nv, "private-test-password") == null);
     try std.testing.expectEqualStrings(try credential_store.fileCommand(arena, password_path), neverest.accountConfigValue(arena, generated_nv, result.account, "smtp.sasl.plain", "password.command").?);
     _ = try materialize(arena, store);
@@ -1186,8 +1132,8 @@ test "declarative setup regenerates overlays and preserves existing configuratio
     try std.testing.expect(saw_icloud_keyring and saw_file_blocked);
     try std.testing.expectError(error.PasswordUpdateUnsupported, updatePassword(arena, store, "new@example.com", .{ .password = "new-secret" }));
     try std.testing.expectError(error.AccountNotFound, updatePassword(arena, store, "missing", .{ .password = "new-secret" }));
-    try std.testing.expectError(error.InvalidAppPassword, updatePasswordWith(arena, store, "icloud", .{ .password = "bad\npassword" }, false));
-    const updated = try updatePasswordWith(arena, store, "icloud", .{ .password = "valid-rotated-secret" }, false);
+    try std.testing.expectError(error.InvalidAppPassword, updatePasswordWith(arena, store, "icloud", .{ .password = "bad\npassword" }, false, network));
+    const updated = try updatePasswordWith(arena, store, "icloud", .{ .password = "valid-rotated-secret" }, false, network);
     try std.testing.expect(updated.saved and updated.verified);
     try std.testing.expectEqualStrings("icloud", updated.account);
 }
@@ -1223,7 +1169,6 @@ test "resolveAccountCredential matches external Home Manager Keychain config" {
         .store_root = root,
         .home_dir = root,
         .xdg_config_home = "",
-        .neverest_bin = "",
     };
     const nv_files = try store.configFiles(arena, "neverest");
     switch (resolveAccountCredential(arena, store, nv_files, "gmail")) {

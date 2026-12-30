@@ -309,7 +309,76 @@ fn arrayClosed(raw: []const u8) bool {
     return depth == 0 and quote == null;
 }
 
+pub const AccountEntry = struct {
+    path: []const []const u8,
+    /// Null identifies an explicitly declared table, including empty tables.
+    value: ?[]const u8,
+};
+
+fn keyPath(arena: Allocator, raw: []const u8) !?struct { path: []const []const u8, rest: []const u8 } {
+    var path: std.ArrayList([]const u8) = .empty;
+    var rest = raw;
+    while (true) {
+        const part = parseTomlKeySegment(arena, rest) orelse return null;
+        try path.append(arena, part.val);
+        rest = mem.trimStart(u8, part.rem, " \t");
+        if (rest.len == 0 or rest[0] != '.') break;
+        rest = rest[1..];
+    }
+    return .{ .path = try path.toOwnedSlice(arena), .rest = rest };
+}
+
+/// Enumerate account-local paths for selecting a named endpoint. Keep key
+/// segments separate so a quoted source name containing a dot remains one
+/// identity, and retain each raw value for the layered credential reader.
+pub fn accountEntries(arena: Allocator, document: []const u8, account: []const u8) ![]const AccountEntry {
+    var entries: std.ArrayList(AccountEntry) = .empty;
+    var section: ?[]const []const u8 = null;
+    var lines = mem.splitScalar(u8, document, '\n');
+    while (lines.next()) |raw| {
+        const line = mem.trim(u8, stripTomlComment(raw), " \t\r");
+        if (line.len == 0) continue;
+        if (line[0] == '[') {
+            section = null;
+            if (line.len < 3 or line[1] == '[' or line[line.len - 1] != ']') continue;
+            const parsed = (try keyPath(arena, line[1 .. line.len - 1])) orelse continue;
+            if (parsed.rest.len != 0 or parsed.path.len < 2 or !mem.eql(u8, parsed.path[0], "accounts") or !mem.eql(u8, parsed.path[1], account)) continue;
+            section = parsed.path[2..];
+            if (section.?.len != 0) try entries.append(arena, .{ .path = section.?, .value = null });
+            continue;
+        }
+        const parsed = (try keyPath(arena, line)) orelse continue;
+        if (parsed.rest.len == 0 or parsed.rest[0] != '=') continue;
+        var value = mem.trim(u8, parsed.rest[1..], " \t\r");
+        if (value.len > 0 and value[0] == '[' and !arrayClosed(value)) {
+            var joined: std.ArrayList(u8) = .empty;
+            try joined.appendSlice(arena, value);
+            while (lines.next()) |continuation| {
+                try joined.append(arena, ' ');
+                try joined.appendSlice(arena, mem.trim(u8, stripTomlComment(continuation), " \t\r"));
+                if (arrayClosed(joined.items)) break;
+            }
+            value = try joined.toOwnedSlice(arena);
+        }
+        const prefix = section orelse continue;
+        try entries.append(arena, .{ .path = try mem.concat(arena, []const u8, &.{ prefix, parsed.path }), .value = value });
+    }
+    return entries.toOwnedSlice(arena);
+}
+
 pub fn accountRawValue(arena: Allocator, document: []const u8, account: []const u8, full_key: []const u8) ?[]const u8 {
+    return accountValue(arena, document, account, full_key, false);
+}
+
+pub fn accountHasTable(arena: Allocator, document: []const u8, account: []const u8, full_key: []const u8) bool {
+    return accountValue(arena, document, account, full_key, true) != null;
+}
+
+fn keyBelow(key: []const u8, parent: []const u8) bool {
+    return key.len > parent.len and mem.startsWith(u8, key, parent) and key[parent.len] == '.';
+}
+
+fn accountValue(arena: Allocator, document: []const u8, account: []const u8, full_key: []const u8, table: bool) ?[]const u8 {
     var prefix: ?[]const u8 = null;
     var result: ?[]const u8 = null;
     var lines = mem.splitScalar(u8, document, '\n');
@@ -327,12 +396,17 @@ pub fn accountRawValue(arena: Allocator, document: []const u8, account: []const 
             if (!mem.eql(u8, name.val, account)) continue;
             const remaining = mem.trim(u8, name.rem, " \t");
             if (remaining.len == 0) prefix = "" else if (remaining[0] == '.') prefix = mem.trim(u8, remaining[1..], " \t");
+            if (table) if (prefix) |section| {
+                if (mem.eql(u8, section, full_key) or keyBelow(section, full_key)) return section;
+            };
             continue;
         }
         const section = prefix orelse continue;
         const equal = mem.findScalar(u8, line, '=') orelse continue;
         const key = mem.trim(u8, line[0..equal], " \t");
         const qualified = if (section.len == 0) key else std.fmt.allocPrint(arena, "{s}.{s}", .{ section, key }) catch return null;
+        if (table and keyBelow(qualified, full_key)) return qualified;
+        if (table) continue;
         if (mem.eql(u8, qualified, full_key)) {
             const value = mem.trim(u8, line[equal + 1 ..], " \t\r");
             // Credential commands may be arrays written across multiple
@@ -354,4 +428,25 @@ pub fn accountRawValue(arena: Allocator, document: []const u8, account: []const 
 
 pub fn decodeScalar(arena: Allocator, raw: []const u8) ?[]const u8 {
     return parseTomlStringValue(arena, raw);
+}
+
+pub fn decodeStringArray(arena: Allocator, raw: []const u8) ![]const []const u8 {
+    var rest = mem.trim(u8, raw, " \t\r\n");
+    if (rest.len < 2 or rest[0] != '[') return error.InvalidConfig;
+    rest = mem.trimStart(u8, rest[1..], " \t\r\n");
+    var values: std.ArrayList([]const u8) = .empty;
+    while (rest.len != 0 and rest[0] != ']') {
+        const parsed = (switch (rest[0]) {
+            '"' => parseTomlBasicString(arena, rest),
+            '\'' => parseTomlLiteralString(rest),
+            else => null,
+        }) orelse return error.InvalidConfig;
+        try values.append(arena, parsed.val);
+        rest = mem.trimStart(u8, parsed.rem, " \t\r\n");
+        if (rest.len != 0 and rest[0] == ',') {
+            rest = mem.trimStart(u8, rest[1..], " \t\r\n");
+        } else break;
+    }
+    if (!mem.eql(u8, rest, "]")) return error.InvalidConfig;
+    return values.toOwnedSlice(arena);
 }

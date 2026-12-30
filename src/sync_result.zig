@@ -1,171 +1,95 @@
 const std = @import("std");
+const native = @import("neverest_sync");
 
-const Issue = struct {
-    @"error": ?[]const u8 = null,
-    kind: []const u8 = "",
-    sources: []const []const u8 = &.{},
-    parked: bool = false,
+pub const NativeOutstanding = struct {
+    parked: usize = 0,
+    refused: usize = 0,
+    conflicts: usize = 0,
 };
 
-const Report = struct {
-    parked: []const Issue = &.{},
-    errors: []const Issue = &.{},
-    outstandingConflicts: usize = 0,
-    absences: []const std.json.Value = &.{},
-    unreadable: []const std.json.Value = &.{},
+pub const NativeOutcome = struct {
+    account: []const u8,
+    report: native.imap.FullReport = .{},
+    outstanding: NativeOutstanding = .{},
+    failure: ?[]const u8 = null,
 };
 
-const Outcome = struct {
-    account: []const u8 = "",
-    @"error": ?[]const u8 = null,
-    sources: []const []const u8 = &.{},
-    report: ?Report = null,
-    parked: []const Issue = &.{},
-};
-
-const Run = struct {
-    accounts: []const Outcome = &.{},
-    queue: []const Outcome = &.{},
-};
-
-fn describe(arena: std.mem.Allocator, code: u8, final: []const u8) !?[]const u8 {
-    if (code == 0 or final.len == 0) return null;
-    const run = std.json.parseFromSliceLeaky(Run, arena, final, .{ .ignore_unknown_fields = true }) catch return null;
+/// Preserve Cairn's sync endpoint status contract for in-process runs.
+pub fn encodeNative(arena: std.mem.Allocator, outcomes: []const NativeOutcome) ![]u8 {
+    var retryable = false;
     var parked: usize = 0;
     var conflicts: usize = 0;
-    var absences: usize = 0;
-    var unreadable: usize = 0;
-    var first_failure: ?[]const u8 = null;
-    var retryable_failure: ?[]const u8 = null;
-    for ([_][]const Outcome{ run.accounts, run.queue }) |group| {
-        for (group) |entry| {
-            const report = entry.report orelse Report{ .parked = entry.parked };
-            if (entry.@"error") |reason| {
-                const message = try describeIssue(arena, entry.account, .{ .@"error" = reason, .sources = entry.sources });
-                if (first_failure == null) first_failure = message;
-                if (retryable_failure == null) retryable_failure = message;
-            }
-            for (report.errors) |issue| {
-                if (first_failure == null) first_failure = try describeIssue(arena, entry.account, issue);
-                const needs_review = issue.parked or std.mem.eql(u8, issue.kind, "refusals") or std.mem.eql(u8, issue.kind, "duplicates") or std.mem.eql(u8, issue.kind, "rejected");
-                if (retryable_failure == null and !needs_review) {
-                    retryable_failure = try describeIssue(arena, entry.account, issue);
-                }
-            }
-            parked += report.parked.len;
-            conflicts += report.outstandingConflicts;
-            absences += report.absences.len;
-            unreadable += report.unreadable.len;
+    var held: usize = 0;
+    var messages: std.ArrayList([]const u8) = .empty;
+    for (outcomes) |outcome| {
+        if (outcome.failure) |failure| {
+            retryable = true;
+            try messages.append(arena, try std.fmt.allocPrint(arena, "{s}: {s}", .{ outcome.account, failure }));
+        }
+        const report = outcome.report;
+        if (report.send.retryable != 0) retryable = true;
+        parked += @max(outcome.outstanding.parked, report.queue.parked + report.send.parked + report.send.unconfirmed);
+        parked += outcome.outstanding.refused;
+        conflicts += outcome.outstanding.conflicts;
+        held += report.push.pending;
+        if (report.pim) |pim| {
+            if (pim.pull.contacts) |contacts| held += contacts.collections_held;
+            if (pim.pull.calendar) |calendar| held += calendar.collections_held;
+            if (pim.carddav) |carddav| held += carddav.held;
+            if (pim.caldav) |caldav| held += caldav.held;
+            if (pim.graph_contacts) |contacts| held += contacts.held;
+            if (pim.graph_calendar) |calendar| held += calendar.held;
+            if (pim.google_contacts) |contacts| held += contacts.held;
+            if (pim.google_calendar) |calendar| held += calendar.held;
         }
     }
-    if (code == 4) return retryable_failure orelse first_failure;
-
-    var parts: std.ArrayList([]const u8) = .empty;
-    if (first_failure) |message| try parts.append(arena, message);
-    if (parked > 0) {
-        const label = if (run.accounts.len > 0) "Sync finished" else "Queue processed";
-        try parts.append(arena, try std.fmt.allocPrint(arena, "{s} with {d} parked actions. Review Queue (q).", .{ label, parked }));
-    }
-    if (conflicts > 0) try parts.append(arena, try std.fmt.allocPrint(arena, "{d} unresolved conflicts remain after automatic merge.", .{conflicts}));
-    if (absences > 0) try parts.append(arena, try std.fmt.allocPrint(arena, "{d} collection listings held for unexpected missing messages. Verify the affected mailboxes.", .{absences}));
-    if (unreadable > 0) try parts.append(arena, try std.fmt.allocPrint(arena, "{d} message bodies unavailable for upload. Review the affected items.", .{unreadable}));
-    return if (parts.items.len > 0) try std.mem.join(arena, " ", parts.items) else null;
-}
-
-fn describeIssue(arena: std.mem.Allocator, account: []const u8, issue: Issue) !?[]const u8 {
-    const reason = issue.@"error" orelse return null;
-    const detail = if (issue.sources.len > 0)
-        try std.fmt.allocPrint(arena, "{s}: {s}: {s}", .{ account, reason, issue.sources[0] })
-    else
-        try std.fmt.allocPrint(arena, "{s}: {s}", .{ account, reason });
-    const hint: []const u8 = if (std.mem.eql(u8, issue.kind, "refusals"))
-        " Review the refused change in Queue."
-    else if (std.mem.eql(u8, issue.kind, "rejected"))
-        " The change is retained for a later sync."
-    else
-        "";
-    return if (hint.len == 0) detail else try std.mem.concat(arena, u8, &.{ detail, hint });
-}
-
-/// Neverest emits newline-delimited JSON events followed by its final report.
-pub fn encode(arena: std.mem.Allocator, exit_code: u8, stdout: []const u8, stderr: []const u8) ![]u8 {
-    if (exit_code != 0 and exit_code != 3 and exit_code != 4) {
-        std.log.err("neverest sync failed (exit {d}): {s}", .{ exit_code, stderr });
-        return error.SyncFailed;
-    }
-    var events: std.ArrayList(std.json.Value) = .empty;
-    var final: []const u8 = "";
-    var lines = std.mem.splitScalar(u8, stdout, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0) continue;
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{ .allocate = .alloc_always }) catch return error.SyncFailed;
-        final = line;
-        try events.append(arena, parsed);
-    }
-    const status: []const u8 = switch (exit_code) {
+    if (parked != 0) try messages.append(arena, try std.fmt.allocPrint(arena, "{d} parked or refused actions. Review Queue (q).", .{parked}));
+    if (conflicts != 0) try messages.append(arena, try std.fmt.allocPrint(arena, "{d} unresolved conflicts remain after automatic reconciliation.", .{conflicts}));
+    if (held != 0) try messages.append(arena, try std.fmt.allocPrint(arena, "{d} remote changes still pending.", .{held}));
+    if (retryable) try messages.append(arena, "Retry synchronization later.");
+    const partial = parked != 0 or conflicts != 0 or held != 0;
+    const code: u8 = if (retryable) 4 else if (partial) 3 else 0;
+    const status: []const u8 = switch (code) {
         0 => "complete",
         3 => "partial",
         else => "retryable",
     };
-    const message = try describe(arena, exit_code, final);
-    if (exit_code != 0) std.log.warn("Neverest sync exit {d} ({s})", .{ exit_code, status });
+    const message = if (messages.items.len == 0) null else try std.mem.join(arena, " ", messages.items);
     return std.json.Stringify.valueAlloc(arena, .{
-        .ok = exit_code == 0,
-        .exit_code = exit_code,
+        .ok = code == 0,
+        .exit_code = code,
         .status = status,
         .message = message,
-        .report = if (events.items.len > 0) events.items[events.items.len - 1] else std.json.Value.null,
-        .events = events.items,
+        .report = .{ .accounts = outcomes },
+        .events = @as([]const std.json.Value, &.{}),
     }, .{});
 }
 
-test "sync output preserves warnings and retryable outcomes as valid JSON" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    for ([_]u8{ 0, 3, 4 }) |code| {
-        const result = try encode(arena, code, "{\"event\":\"progress\"}\n{\"accounts\":[]}\n", "");
-        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result, .{});
+test "native sync response distinguishes complete, partial and retryable runs" {
+    var buffer = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer buffer.deinit();
+    const arena = buffer.allocator();
+    const completed = try encodeNative(arena, &.{.{ .account = "gmail", .report = .{ .pull = .{ .received = 1 } } }});
+    const partial = try encodeNative(arena, &.{.{ .account = "icloud", .outstanding = .{ .parked = 1, .refused = 1, .conflicts = 2 }, .report = .{ .push = .{ .pending = 3 } } }});
+    const failed = try encodeNative(arena, &.{ .{ .account = "gmail", .report = .{ .queue = .{ .applied = 1 } } }, .{ .account = "icloud", .failure = "NetworkTimeout" } });
+    for ([_][]const u8{ completed, partial, failed }, [_]u8{ 0, 3, 4 }) |body, code| {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
         try std.testing.expectEqual(code == 0, parsed.object.get("ok").?.bool);
         try std.testing.expectEqual(@as(i64, code), parsed.object.get("exit_code").?.integer);
-        try std.testing.expectEqual(@as(usize, 2), parsed.object.get("events").?.array.items.len);
+        try std.testing.expect(parsed.object.get("report").?.object.get("accounts").?.array.items.len > 0);
     }
-    try std.testing.expectError(error.SyncFailed, encode(arena, 0, "bad json", ""));
+    try std.testing.expect(std.mem.indexOf(u8, partial, "2 parked or refused actions") != null);
+    try std.testing.expect(std.mem.indexOf(u8, partial, "2 unresolved conflicts") != null);
+    try std.testing.expect(std.mem.indexOf(u8, partial, "3 remote changes still pending") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failed, "icloud: NetworkTimeout") != null);
 }
 
-test "parked warnings and account failures have different explanations" {
+test "native submit retry remains retryable while preserving parked actions" {
     var buffer = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer buffer.deinit();
     const arena = buffer.allocator();
-    const parked =
-        \\{"accounts":[{"account":"gmail","report":{"parked":[{"row":1}]}},{"account":"icloud","report":{"parked":[{"row":2}]}}]}
-    ;
-    try std.testing.expectEqualStrings("Sync finished with 2 parked actions. Review Queue (q).", (try describe(arena, 3, parked)).?);
-    try std.testing.expect(try describe(arena, 4, parked) == null);
-    const failed =
-        \\{"accounts":[{"account":"gmail","report":{"parked":[{}]}},{"account":"icloud","error":"offline"}]}
-    ;
-    try std.testing.expectEqualStrings("icloud: offline", (try describe(arena, 4, failed)).?);
-}
-
-test "conflicts, suspicious absences and refused writes are reported explicitly" {
-    var buffer = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer buffer.deinit();
-    const arena = buffer.allocator();
-    const partial =
-        \\{"accounts":[{"account":"gmail","report":{"outstandingConflicts":2,"absences":[{}],"unreadable":[{}],"errors":[{"kind":"refusals","error":"Cannot update message","sources":["NOPERM"]}]}},{"account":"icloud","report":{"parked":[{}]}}]}
-    ;
-    const message = (try describe(arena, 3, partial)).?;
-    try std.testing.expect(std.mem.indexOf(u8, message, "NOPERM") != null);
-    try std.testing.expect(std.mem.indexOf(u8, message, "refused change") != null);
-    try std.testing.expect(std.mem.indexOf(u8, message, "2 unresolved conflicts") != null);
-    try std.testing.expect(std.mem.indexOf(u8, message, "unexpected missing messages") != null);
-    try std.testing.expect(std.mem.indexOf(u8, message, "bodies unavailable") != null);
-    try std.testing.expect(std.mem.indexOf(u8, message, "1 parked actions") != null);
-
-    const retryable =
-        \\{"accounts":[{"account":"gmail","report":{"errors":[{"kind":"refusals","error":"permission denied"}]}},{"account":"icloud","error":"connection unavailable"}]}
-    ;
-    try std.testing.expectEqualStrings("icloud: connection unavailable", (try describe(arena, 4, retryable)).?);
+    const result = try encodeNative(arena, &.{.{ .account = "gmail", .report = .{ .send = .{ .retryable = 1, .unconfirmed = 1 } } }});
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result, .{});
+    try std.testing.expectEqual(@as(i64, 4), parsed.object.get("exit_code").?.integer);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.object.get("message").?.string, "1 parked or refused") != null);
 }

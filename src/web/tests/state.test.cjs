@@ -49,6 +49,23 @@ function harness() {
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const message = id => ({ id, account: "gmail", mailbox: "INBOX", flags: [] });
 
+test("duplicate named mailboxes identify their sources and archive within the originating endpoint", () => {
+  const { ctx, state } = harness();
+  state.account = "named";
+  state.mailboxes = [
+    { name: "named/personal/Archive", source: "personal", display_name: "Archive", role: "archive" },
+    { name: "named/office/INBOX", source: "office", display_name: "INBOX" },
+    { name: "named/office/Archive", source: "office", display_name: "Archive" },
+  ];
+  ctx.MAILBOX_LABELS = { inbox: "Inbox", archive: "Archive" };
+  vm.runInContext(source("01-core.js", "  function formatMailboxName(", "  function isHiddenMailbox("), ctx);
+  vm.runInContext(source("04-actions.js", "  function getArchiveMailbox(", "  const pendingMessageActions"), ctx);
+  assert.equal(ctx.formatMailboxName("named/office/INBOX"), "Inbox (office)");
+  assert.equal(ctx.getArchiveMailbox("named", "named/office/INBOX"), "named/office/Archive");
+  state.mailboxes.pop();
+  assert.equal(ctx.getArchiveMailbox("named", "named/office/INBOX"), null);
+});
+
 test("account setup keeps iCloud sending address separate from the login", () => {
   const { ctx } = harness();
   vm.runInContext(source("09-settings-init.js", "  function setupPayload(", "  async function submitAccountSetup("), ctx);
@@ -77,6 +94,7 @@ test("Outlook account setup uses OAuth and clears credentials after starting aut
   assert.equal(ctx.$("setupPasswordField").hidden, true);
   assert.equal(ctx.$("setupPassword").value, "");
   assert.equal(ctx.$("setupOAuthField").hidden, false);
+  assert.equal(ctx.$("setupOutlookImapHint").hidden, false);
   assert.equal(ctx.$("setupPimField").hidden, false);
   ctx.$("setupEmail").value = " me@outlook.com ";
   ctx.$("setupContacts").checked = true;

@@ -3,13 +3,6 @@ const Io = std.Io;
 const cairn = @import("cairn");
 const token_storage = @import("api_token.zig");
 
-fn extractExecutable(io: Io, dir: Io.Dir, name: []const u8, data: []const u8) !void {
-    const file = try dir.createFile(io, name, .{ .exclusive = true, .permissions = @fromBackingInt(@intCast(0o700)) });
-    defer file.close(io);
-    try file.writeStreamingAll(io, data);
-    try file.setPermissions(io, @fromBackingInt(@intCast(0o700)));
-}
-
 const usage =
     \\Cairn - Zig HTTP REST API & Web UI over Neverest pimdir store
     \\
@@ -234,18 +227,23 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
     // Neverest and Carillon invoke this local helper for a fresh OAuth access
-    // token. It never starts a web server or extracts the embedded programs.
+    // token. It never starts a web server.
     if (args.len > 1 and std.mem.eql(u8, args[1], "--oauth-token")) {
         if (args.len != 4) {
-            std.log.err("usage: cairn --oauth-token <gmail|outlook> <email>", .{});
+            std.log.err("usage: cairn --oauth-token <gmail|outlook|outlook-imap> <email>", .{});
             std.process.exit(1);
         }
-        const provider = std.meta.stringToEnum(cairn.cairn_config.Provider, args[2]) orelse {
+        const outlook_imap = std.mem.eql(u8, args[2], "outlook-imap");
+        const provider = if (outlook_imap) .outlook else std.meta.stringToEnum(cairn.cairn_config.Provider, args[2]) orelse {
             std.log.err("unsupported OAuth provider", .{});
             std.process.exit(1);
         };
         const root = try cairn.cairn_config.directory(arena, env.get("HOME") orelse "", env.get("XDG_CONFIG_HOME") orelse "");
-        const token = cairn.oauth.accessToken(arena, io, root, provider, args[3]) catch |err| {
+        const token_result = if (outlook_imap)
+            cairn.oauth.outlookImapAccessToken(arena, io, root, args[3])
+        else
+            cairn.oauth.accessToken(arena, io, root, provider, args[3]);
+        const token = token_result catch |err| {
             std.log.err("OAuth credentials unavailable: {s}; authorize the account in Cairn", .{@errorName(err)});
             std.process.exit(1);
         };
@@ -323,23 +321,9 @@ pub fn main(init: std.process.Init) !void {
             return;
         },
         .run => |cfg| {
-            const temp_root = if (env.get("TMPDIR")) |path|
-                if (std.fs.path.isAbsolute(path)) path else "/tmp"
-            else
-                "/tmp";
-            var random: [16]u8 = undefined;
-            try io.randomSecure(&random);
-            const directory = try std.fmt.allocPrint(arena, "{s}/cairn-tools-{s}", .{
-                temp_root, std.fmt.bytesToHex(random, .lower),
-            });
-            try Io.Dir.createDirAbsolute(io, directory, @fromBackingInt(@intCast(0o700)));
-            defer Io.Dir.cwd().deleteTree(io, directory) catch {};
-            var dir = try Io.Dir.openDirAbsolute(io, directory, .{});
-            defer dir.close(io);
-            try extractExecutable(io, dir, "neverest", @embedFile("embedded_neverest"));
-            var embedded_cfg = cfg;
-            embedded_cfg.neverest_bin = try std.fs.path.join(arena, &.{ directory, "neverest" });
-            try cairn.server.run(gpa, io, embedded_cfg);
+            var runtime = cfg;
+            runtime.sync_options.environ = env;
+            try cairn.server.run(gpa, io, runtime);
         },
     }
 }

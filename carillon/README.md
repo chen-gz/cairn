@@ -1,6 +1,6 @@
 # Carillon for Cairn
 
-A native Zig inbox watcher for Cairn. IMAP and Microsoft Graph watches run in the backend process, and an arrival or reconnect requests a pull-only Neverest sync. The watcher itself performs read-only network operations.
+A native Zig inbox watcher for Cairn. IMAP IDLE watches run in the backend process for all providers, and an arrival or reconnect requests a pull-only Neverest sync. The watcher itself performs read-only network operations.
 
 ## Build
 
@@ -33,13 +33,14 @@ App-password accounts use `imap.sasl.plain.username` and `imap.sasl.plain.passwo
 
 ```toml
 [accounts.outlook]
-msgraph.user-id = "me"
-msgraph.mailbox = "inbox"
-msgraph.auth.token.command = "cairn --oauth-token outlook you@outlook.com"
-msgraph.watch.poll.interval = 60
+imap.server = "imaps://outlook.office365.com:993"
+imap.mailbox = "INBOX"
+imap.sasl.xoauth2.username = "you@outlook.com"
+imap.sasl.xoauth2.token.command = "cairn --oauth-token outlook-imap you@outlook.com"
+imap.watch.idle.timeout = "10m"
 ```
 
-Both mechanisms retrieve credentials when needed from the configured commands. IMAP verifies TLS certificates and uses IDLE with a polling fallback. Microsoft Graph follows the folder's created-message [delta links](https://learn.microsoft.com/graph/delta-query-messages) using the saved cursor for subsequent polls. Each account independently reconnects with backoff.
+The watcher retrieves credentials when needed, verifies TLS certificates, and uses IMAP IDLE exclusively. Each account independently reconnects with backoff after a network failure. If a server does not accept IDLE, its watcher stops until the configuration is reloaded. Outlook requires IMAP access and OAuth consent for Exchange IMAP; Graph remains the email synchronization backend.
 
 ## Library
 
