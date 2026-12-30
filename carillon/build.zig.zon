@@ -1,0 +1,10 @@
+.{
+    .name = .carillon,
+    .version = "0.1.0",
+    .fingerprint = 0xbc1dc75e02e8d86e,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .himalaya = .{ .path = "../himalaya" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "test", "README.md" },
+}

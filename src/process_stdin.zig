@@ -55,10 +55,24 @@ test "process_stdin pipes input without exposing it in argv" {
     const result = try run(
         arena,
         io,
-        &.{ "/bin/cat" },
+        &.{"/bin/cat"},
         "secret-from-stdin",
         .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     );
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
     try std.testing.expectEqualStrings("secret-from-stdin", result.stdout);
+}
+
+test "process_stdin drains both output streams and enforces limits and timeout" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+    const out = try run(arena, io, &.{ "/bin/sh", "-c", "head -c 131072 /dev/zero | tr '\\0' 'e' >&2; cat" }, "hello-stdin", timeout);
+    try std.testing.expectEqualStrings("hello-stdin", out.stdout);
+    const failed = try run(arena, io, &.{ "/bin/sh", "-c", "echo boom >&2; exit 2" }, "", timeout);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, failed.term);
+    try std.testing.expectError(error.StreamTooLong, run(arena, io, &.{ "/bin/sh", "-c", "head -c 1050000 /dev/zero | tr '\\0' 'a'" }, "", timeout));
+    try std.testing.expectError(error.Timeout, run(arena, io, &.{ "/bin/sh", "-c", "sleep 5" }, "", .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }));
 }

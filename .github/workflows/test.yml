@@ -1,0 +1,51 @@
+name: Test
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Zig unit and isolated end-to-end tests
+        run: zig build test test-e2e -Doptimize=ReleaseSafe --summary all
+      - name: Frontend tests
+        run: node --test src/web/tests/state.test.cjs
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Zig unit, isolated end-to-end and native WebView tests
+        run: zig build test test-e2e -Doptimize=ReleaseSafe --summary all
+      - name: macOS native logic tests
+        run: |
+          swiftc macos/CairnBackendState.swift macos/tests/main.swift -o "$RUNNER_TEMP/cairn-native-tests"
+          "$RUNNER_TEMP/cairn-native-tests"

@@ -76,8 +76,6 @@ pub const ServerConfig = struct {
     default_account: ?[]const u8 = null,
     api_token: ?[]const u8 = null,
     neverest_bin: []const u8 = "neverest",
-    himalaya_bin: []const u8 = "himalaya",
-    carillon_bin: []const u8 = "carillon",
 };
 
 pub const MailboxesResult = struct {
@@ -1125,7 +1123,7 @@ fn backendErrorResponse(arena: Allocator, err: anyerror) !Response {
     if (err == neverest.StoreError.SendConfigMissing) {
         return .{
             .status = .unprocessable_entity,
-            .body = try jsonError(arena, "sender address not configured; set email under [accounts.<name>] in himalaya config.toml"),
+            .body = try jsonError(arena, "sender address not configured; set the email in Cairn config.json or cairn/himalaya/config.toml"),
         };
     }
     return .{
@@ -1163,8 +1161,6 @@ pub fn run(gpa: Allocator, io: Io, cfg: ServerConfig) !void {
             .xdg_config_home = cfg.xdg_config_home,
             .home_dir = cfg.home_dir,
             .neverest_bin = cfg.neverest_bin,
-            .himalaya_bin = cfg.himalaya_bin,
-            .carillon_bin = cfg.carillon_bin,
             .write_mutex = &write_mutex,
             .sync_running = &sync_running,
             .db_pool = &db_pool,

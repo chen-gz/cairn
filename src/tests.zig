@@ -10,13 +10,20 @@ const server = @import("server.zig");
 const watcher = @import("watcher.zig");
 
 const schema_sql =
-    \\CREATE TABLE collections (id TEXT PRIMARY KEY, kind TEXT, account TEXT, name TEXT);
-    \\CREATE TABLE objects (id INTEGER PRIMARY KEY, hash TEXT, size INTEGER);
-    \\CREATE TABLE items (id INTEGER PRIMARY KEY, collection TEXT, seq INTEGER, deleted INTEGER, marks INTEGER, keywords TEXT, object INTEGER, changed INTEGER, retained_by INTEGER, link_id TEXT);
-    \\CREATE TABLE bindings (item INTEGER, handle TEXT, base_present INTEGER, base_marks INTEGER, base_flags_known INTEGER, base_keywords TEXT);
+    \\PRAGMA journal_mode=WAL;
+    \\PRAGMA user_version=1;
+    \\CREATE TABLE store_meta(id INTEGER PRIMARY KEY, store_id TEXT, incarnation INTEGER, format TEXT, format_version TEXT, version INTEGER, produce_version INTEGER, hash_algo TEXT);
+    \\INSERT INTO store_meta VALUES(1, '0123456789abcdef0123456789abcdef', 1, 'pimdir', 'storage-v1', 1, 1, 'blake3');
+    \\CREATE TABLE collections (id TEXT PRIMARY KEY, kind TEXT, account TEXT, name TEXT, role TEXT);
+    \\CREATE TABLE sources(collection TEXT,source TEXT);
+    \\CREATE TABLE capabilities(account TEXT,source TEXT,collection TEXT,capability TEXT,support TEXT,detail TEXT);
+    \\CREATE TABLE performers(account TEXT,capability TEXT,source TEXT);
+    \\CREATE TABLE objects (id INTEGER PRIMARY KEY, hash TEXT UNIQUE, size INTEGER, refcount INTEGER NOT NULL DEFAULT 0 CHECK(refcount>=0));
+    \\CREATE TABLE items (id INTEGER PRIMARY KEY, collection TEXT, seq INTEGER, deleted INTEGER, marks INTEGER, keywords TEXT, object INTEGER, changed INTEGER, retained_by INTEGER, link_id TEXT, flags_known INTEGER DEFAULT 1);
+    \\CREATE TABLE bindings (item INTEGER, handle TEXT, base_present INTEGER, base_marks INTEGER, base_flags_known INTEGER, base_keywords TEXT, collection TEXT, source TEXT, refusal TEXT, refused_at TEXT);
     \\CREATE TABLE summary (item INTEGER, uid TEXT, title TEXT, sender TEXT, sender_name TEXT, date TEXT, size INTEGER, attachment INTEGER);
     \\CREATE TABLE summary_value (item INTEGER, name TEXT, value TEXT);
-    \\CREATE TABLE queue (id INTEGER PRIMARY KEY, collection TEXT, action TEXT, payload TEXT, target_collection TEXT, object INTEGER, error TEXT);
+    \\CREATE TABLE queue (id INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT, action TEXT, payload TEXT, target_collection TEXT, object INTEGER, error TEXT, created_at TEXT DEFAULT '2026-12-24T12:00:00.000Z', producer TEXT DEFAULT 'fixture', attempts INTEGER DEFAULT 0);
 ;
 
 const SeedFixture = struct {
@@ -24,14 +31,12 @@ const SeedFixture = struct {
     root_path: []u8,
     home_dir: []u8,
     xdg_dir: []u8,
-    mock_himalaya: []u8,
     mock_neverest: []u8,
     cli_log: []u8,
 
     const hash_mime_edge = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa23";
     const hash_icloud_in = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb24";
     const hash_missing = "cccccccccccccccccccccccccccccccccccccccccccccccccc25";
-    const hash_queued = "dddddddddddddddddddddddddddddddddddddddddddddddddd26";
     const hash_dup = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee27";
 
     fn init(io: Io, arena: Allocator) !SeedFixture {
@@ -43,7 +48,6 @@ const SeedFixture = struct {
 
         try tmp.dir.createDirPath(io, "objects/aa");
         try tmp.dir.createDirPath(io, "objects/bb");
-        try tmp.dir.createDirPath(io, "objects/dd");
         try tmp.dir.createDirPath(io, "home/.config/himalaya");
         try tmp.dir.createDirPath(io, "xdg/himalaya");
         try tmp.dir.createDirPath(io, "xdg/neverest");
@@ -105,8 +109,10 @@ const SeedFixture = struct {
             "\r\n" ++
             "Queued email body\r\n";
 
+        const hash_queued = @import("himalaya").mail.hash(raw_queued);
+        try tmp.dir.createDirPath(io, try std.fmt.allocPrint(arena, "objects/{s}", .{hash_queued[0..2]}));
         try tmp.dir.writeFile(io, .{
-            .sub_path = "objects/dd/" ++ hash_queued,
+            .sub_path = try std.fmt.allocPrint(arena, "objects/{s}/{s}", .{ hash_queued[0..2], &hash_queued }),
             .data = raw_queued,
         });
 
@@ -131,6 +137,8 @@ const SeedFixture = struct {
                 \\display-name = "Doe, John" # comma requires RFC 5322 quoting
                 \\pimdir.root = "{s}"
                 \\pimdir.account = "gmail"
+                \\mailbox.alias.sent = "gmail:all"
+                \\message.send.save-copy = false
                 \\[accounts.icloud]
                 \\email = "icloud@example.com"
                 \\pimdir.root = "{s}"
@@ -143,35 +151,9 @@ const SeedFixture = struct {
         });
         try tmp.dir.writeFile(io, .{ .sub_path = "xdg/neverest/config.toml", .data = try std.fmt.allocPrint(arena, "[accounts.gmail]\nstore.root = \"{s}\"\n[accounts.icloud]\nstore.root = \"{s}\"\n", .{ root_path, root_path }) });
 
-        // Mock CLI scripts that log invocations and return deterministic JSON.
+        // Mock only the remote-sync CLI. The native library stages real queue rows.
         const cli_log = try std.fmt.allocPrint(arena, "{s}/cli.log", .{root_path});
-        const mock_himalaya = try std.fmt.allocPrint(arena, "{s}/bin/himalaya", .{root_path});
         const mock_neverest = try std.fmt.allocPrint(arena, "{s}/bin/neverest", .{root_path});
-
-        const himalaya_sh = try std.fmt.allocPrint(
-            arena,
-            \\#!/bin/sh
-            \\printf 'HIMALAYA %s\n' "$*" >> "{s}"
-            \\if printf '%s' "$*" | grep -q 'queue list'; then
-            \\  printf '{{"actions":[{{"row":1,"kind":"set-flags","collection":"gmail:in"}},{{"row":2,"kind":"set-flags","collection":"gmail:in"}}],"parked":[],"errors":[],"refused":[]}}'
-            \\  exit 0
-            \\fi
-            \\if printf '%s' "$*" | grep -q 'message send'; then
-            \\  cat > "{s}/last_send.eml"
-            \\  printf '{{"queued":true}}'
-            \\  exit 0
-            \\fi
-            \\if printf '%s' "$*" | grep -q 'message add'; then
-            \\  cat > "{s}/last_draft.eml"
-            \\  printf '{{"draft":true}}'
-            \\  exit 0
-            \\fi
-            \\printf '{{"ok":true}}'
-            \\
-        ,
-            .{ cli_log, root_path, root_path },
-        );
-        try writeExecutable(tmp.dir, io, "bin/himalaya", himalaya_sh);
 
         const neverest_sh = try std.fmt.allocPrint(
             arena,
@@ -201,6 +183,7 @@ const SeedFixture = struct {
             \\  ('gmail:in', 'message/rfc822', 'gmail', 'INBOX'),
             \\  ('gmail:all', 'message/rfc822', 'gmail', '[Gmail]/All Mail'),
             \\  ('gmail:drafts', 'message/rfc822', 'gmail', 'Drafts'),
+            \\  ('gmail:trash', 'message/rfc822', 'gmail', 'Trash'),
             \\  ('icloud/imap/INBOX', 'message/rfc822', 'icloud', 'INBOX'),
             \\  ('icloud/imap/Archive', 'message/rfc822', 'icloud', 'Archive');
             \\INSERT INTO objects (id, hash, size) VALUES
@@ -238,7 +221,13 @@ const SeedFixture = struct {
             \\  (1, 'gmail:in', 'set-flags', '{{"seq":10,"base":[],"flags":[]}}', NULL, NULL, NULL),
             \\  (2, 'gmail:in', 'set-flags', '{{"seq":10,"base":[],"flags":["\\Seen","\\Flagged"]}}', NULL, NULL, NULL),
             \\  (3, 'gmail:in', 'move', '{{"seq":30}}', 'gmail:all', NULL, NULL),
-            \\  (7, 'gmail:all', 'submit', '{{"rcpts":["dest@example.com"]}}', NULL, 4, NULL);
+            \\  (7, 'gmail:all', 'submit', '{{"v":1,"source":"gmail/imap","from":"sender@example.com","rcpts":["dest@example.com"],"subject":"Queued Outbound"}}', NULL, 4, NULL);
+            \\UPDATE objects SET refcount=1 WHERE id=4;
+            \\UPDATE collections SET role='inbox' WHERE name='INBOX';
+            \\UPDATE collections SET role='drafts' WHERE name='Drafts';
+            \\UPDATE collections SET role='trash' WHERE name='Trash';
+            \\INSERT INTO sources SELECT id,account||'/imap' FROM collections;
+            \\UPDATE bindings SET collection=(SELECT collection FROM items WHERE items.id=bindings.item), source=(SELECT c.account||'/imap' FROM items i JOIN collections c ON c.id=i.collection WHERE i.id=bindings.item);
         ,
             .{
                 schema_sql,
@@ -247,7 +236,7 @@ const SeedFixture = struct {
                 hash_icloud_in,
                 raw_icloud.len,
                 hash_missing,
-                hash_queued,
+                &hash_queued,
                 raw_queued.len,
                 hash_dup,
                 raw_mime_edge.len,
@@ -255,6 +244,9 @@ const SeedFixture = struct {
             },
         );
 
+        try tmp.dir.setFilePermissions(io, ".", .fromMode(0o700), .{});
+        const db_file = try tmp.dir.createFile(io, "pimdir.db", .{ .permissions = .fromMode(0o600) });
+        db_file.close(io);
         try neverest.sqlite.seedTestDatabase(arena, db_path, seed_sql);
 
         return .{
@@ -262,7 +254,6 @@ const SeedFixture = struct {
             .root_path = root_path,
             .home_dir = try std.fmt.allocPrint(arena, "{s}/home", .{root_path}),
             .xdg_dir = try std.fmt.allocPrint(arena, "{s}/xdg", .{root_path}),
-            .mock_himalaya = mock_himalaya,
             .mock_neverest = mock_neverest,
             .cli_log = cli_log,
         };
@@ -280,11 +271,17 @@ const SeedFixture = struct {
             .xdg_config_home = xdg,
             .home_dir = self.home_dir,
             .neverest_bin = self.mock_neverest,
-            .himalaya_bin = self.mock_himalaya,
             .write_mutex = write_mutex,
         };
     }
 };
+
+fn queuedBody(arena: Allocator, store: neverest.Store, row: u64) ![]const u8 {
+    const sql = try std.fmt.allocPrint(arena, "SELECT o.hash AS hash FROM queue q JOIN objects o ON o.id=q.object WHERE q.id={d}", .{row});
+    const rows = try std.json.parseFromSliceLeaky([]struct { hash: []const u8 }, arena, try store.queryJson(arena, sql), .{});
+    if (rows.len != 1) return error.MissingQueueObject;
+    return Io.Dir.cwd().readFileAlloc(store.io, try store.objectPath(arena, rows[0].hash), arena, .limited(64 * 1024));
+}
 
 fn writeExecutable(dir: Io.Dir, io: Io, sub_path: []const u8, data: []const u8) !void {
     const f = try dir.createFile(io, sub_path, .{ .permissions = .executable_file });
@@ -309,32 +306,25 @@ test "Gmail read state stages the matching INBOX and All Mail copies by message 
 
     const unread_result = try store.updateFlags(arena, "gmail", "INBOX", 20, &.{}, &.{ "\\Seen", "\\Flagged" });
     try std.testing.expect(mem.find(u8, unread_result, "\"mirrored\":true") != null);
-    var log = try fx.tmp.dir.readFileAlloc(io, "cli.log", arena, .limited(64 * 1024));
-    try std.testing.expect(mem.find(u8, log, "pimdir flag remove -m gmail:in -f \\Seen -f \\Flagged 20") != null);
-    try std.testing.expect(mem.find(u8, log, "pimdir flag remove -m gmail:all -f \\Seen 99") != null);
-    try std.testing.expect(mem.find(u8, log, "pimdir flag remove -m gmail:all -f \\Seen -f \\Flagged") == null);
-    try std.testing.expect(mem.find(u8, log, "-m icloud/imap/INBOX") == null);
+    const unread_rows = try store.queryJson(arena, "SELECT collection,json_extract(payload,'$.seq') AS seq,json_extract(payload,'$.flags') AS flags FROM queue WHERE id>7 ORDER BY id");
+    try std.testing.expectEqualStrings("[{\"collection\":\"gmail:in\",\"seq\":20,\"flags\":\"[]\"},{\"collection\":\"gmail:all\",\"seq\":99,\"flags\":\"[]\"}]", unread_rows);
 
-    // Simulate the local queue having been applied, then mark the All Mail
-    // copy read. The corresponding INBOX item has a different local sequence.
-    try neverest.sqlite.seedTestDatabase(arena, db_path, "UPDATE items SET marks = 0 WHERE id IN (3, 4);");
+    // Simulate the owner applying these rows, then mark the All Mail copy read.
+    try neverest.sqlite.seedTestDatabase(arena, db_path, "DELETE FROM queue WHERE id>7; UPDATE items SET marks=0 WHERE id IN (3,4);");
     const read_result = try store.updateFlags(arena, "gmail", "[Gmail]/All Mail", 99, &.{"\\Seen"}, &.{});
     try std.testing.expect(mem.find(u8, read_result, "\"mirrored\":true") != null);
-    log = try fx.tmp.dir.readFileAlloc(io, "cli.log", arena, .limited(64 * 1024));
-    try std.testing.expect(mem.find(u8, log, "pimdir flag add -m gmail:all -f \\Seen 99") != null);
-    try std.testing.expect(mem.find(u8, log, "pimdir flag add -m gmail:in -f \\Seen 20") != null);
+    const read_rows = try store.queryJson(arena, "SELECT collection,json_extract(payload,'$.seq') AS seq FROM queue WHERE id>7 ORDER BY id");
+    try std.testing.expectEqualStrings("[{\"collection\":\"gmail:all\",\"seq\":99},{\"collection\":\"gmail:in\",\"seq\":20}]", read_rows);
 
     // An already marked peer needs no duplicate queue action.
-    try neverest.sqlite.seedTestDatabase(arena, db_path, "UPDATE items SET marks = 1 WHERE id = 4;");
-    const before = log.len;
+    try neverest.sqlite.seedTestDatabase(arena, db_path, "DELETE FROM queue WHERE id>7; UPDATE items SET marks=1 WHERE id IN (3,4);");
+    const before = try store.queryJson(arena, "SELECT * FROM queue ORDER BY id");
     const no_duplicate = try store.updateFlags(arena, "gmail", "INBOX", 20, &.{"\\Seen"}, &.{});
     try std.testing.expect(mem.find(u8, no_duplicate, "\"mirrored\":false") != null);
-    log = try fx.tmp.dir.readFileAlloc(io, "cli.log", arena, .limited(64 * 1024));
-    try std.testing.expect(mem.find(u8, log[before..], "pimdir flag add -m gmail:all") == null);
+    try std.testing.expectEqualStrings(before, try store.queryJson(arena, "SELECT * FROM queue ORDER BY id"));
 
     // A pending unread action takes precedence over the peer's stored marks.
-    try neverest.sqlite.seedTestDatabase(arena, db_path, "INSERT INTO queue (id, collection, action, payload) " ++
-        "VALUES (8, 'gmail:all', 'set-flags', '{\"seq\":99,\"flags\":[]}');");
+    try neverest.sqlite.seedTestDatabase(arena, db_path, "INSERT INTO queue (collection,action,payload) VALUES ('gmail:all','set-flags','{\"v\":1,\"seq\":99,\"flags\":[]}');");
     const pending_unread = try store.updateFlags(arena, "gmail", "INBOX", 20, &.{"\\Seen"}, &.{});
     try std.testing.expect(mem.find(u8, pending_unread, "\"mirrored\":true") != null);
 }
@@ -349,7 +339,6 @@ test "background pull selects the localized Outlook inbox without applying the s
 
     const db_path = try std.fs.path.join(arena, &.{ fx.root_path, "pimdir.db" });
     try neverest.sqlite.seedTestDatabase(arena, db_path,
-        \\ALTER TABLE collections ADD COLUMN role TEXT;
         \\INSERT INTO collections (id, kind, account, name, role) VALUES
         \\  ('outlook/msgraph-mail/收件箱', 'message/rfc822', 'outlook', '收件箱', 'inbox'),
         \\  ('outlook/msgraph-calendar/Calendar', 'text/calendar', 'outlook', 'Calendar', 'default');
@@ -515,7 +504,7 @@ test "integration: Store + MIME + NeverestBackend + server.dispatch over SQLite 
     try std.testing.expectEqual(http.Status.bad_request, nul_query.status);
     try std.testing.expectError(neverest.StoreError.InvalidObjectHash, nv.store.objectPath(arena, "../bad"));
 
-    // 4. Queue inspection & mock CLI write endpoints + XDG From header precedence:
+    // 4. Actual native queue writes and XDG From header precedence:
     const q_list = try server.dispatch(arena, .GET, "/accounts/gmail/queue", "", auth, "tok", backend);
     try std.testing.expectEqual(http.Status.ok, q_list.status);
     try std.testing.expect(mem.find(u8, q_list.body, "+\\\\Seen +\\\\Flagged") != null);
@@ -527,19 +516,24 @@ test "integration: Store + MIME + NeverestBackend + server.dispatch over SQLite 
     // Send uses XDG config ("Doe, John" <xdg-gmail@example.com>) over $HOME
     const send_ok = try server.dispatch(arena, .POST, "/accounts/gmail/send", "{\"to\":\"dest@example.com\",\"subject\":\"Hi\",\"body\":\"Hello\"}", auth, "tok", backend);
     try std.testing.expectEqual(http.Status.ok, send_ok.status);
-    const sent_eml = try fx.tmp.dir.readFileAlloc(io, "last_send.eml", arena, .limited(64 * 1024));
+    const sent_row = try std.json.parseFromSliceLeaky(struct { row: u64, handle: []const u8 }, arena, send_ok.body, .{ .ignore_unknown_fields = true });
+    const sent_eml = try queuedBody(arena, nv_store, sent_row.row);
+    const preview = (try nv_store.getQueueEmail(arena, "gmail", sent_row.handle)).?;
+    try std.testing.expectEqualStrings("Hi", preview.subject);
+    try std.testing.expectError(error.StoreReset, nv_store.getQueueEmail(arena, "gmail", try std.fmt.allocPrint(arena, "0123456789abcdef0123456789abcdef.2.{d}", .{sent_row.row})));
     try std.testing.expect(mem.find(u8, sent_eml, "From: \"Doe, John\" <xdg-gmail@example.com>\r\n") != null);
 
     // Draft resolves Drafts collection ID ("gmail:drafts") and omits To
     const draft_ok = try server.dispatch(arena, .POST, "/accounts/gmail/drafts", "{\"subject\":\"WIP\",\"body\":\"Draft\"}", auth, "tok", backend);
     try std.testing.expectEqual(http.Status.ok, draft_ok.status);
-    const draft_eml = try fx.tmp.dir.readFileAlloc(io, "last_draft.eml", arena, .limited(64 * 1024));
+    const draft_row = try std.json.parseFromSliceLeaky(struct { row: u64 }, arena, draft_ok.body, .{ .ignore_unknown_fields = true });
+    const draft_eml = try queuedBody(arena, nv_store, draft_row.row);
     try std.testing.expect(mem.find(u8, draft_eml, "To:") == null);
 
-    // Flags / Move / Delete / Cancel / Sync through mock CLIs
+    // Native flags, move, delete and cancel; remote sync remains mocked.
     try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .POST, "/accounts/gmail/emails/10/flags", "{\"mailbox\":\"INBOX\",\"add\":[\"\\\\Seen\"]}", auth, "tok", backend)).status);
     try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .POST, "/accounts/gmail/emails/10/move", "{\"from\":\"INBOX\",\"to\":\"[Gmail]/All Mail\"}", auth, "tok", backend)).status);
-    try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .DELETE, "/accounts/gmail/emails/10?mailbox=INBOX", "", auth, "tok", backend)).status);
+    try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .DELETE, "/accounts/gmail/emails/40?mailbox=INBOX", "", auth, "tok", backend)).status);
     try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .DELETE, "/accounts/gmail/queue/1", "", auth, "tok", backend)).status);
     try std.testing.expectEqual(http.Status.ok, (try server.dispatch(arena, .POST, "/accounts/gmail/sync?queue_only=1", "", auth, "tok", backend)).status);
 
@@ -560,15 +554,17 @@ test "integration: Store + MIME + NeverestBackend + server.dispatch over SQLite 
     const wrong_store = try server.dispatch(arena, .POST, "/accounts/gmail/sync", "", auth, "tok", backend);
     try std.testing.expectEqual(http.Status.conflict, wrong_store.status);
     const cli_log = try fx.tmp.dir.readFileAlloc(io, "cli.log", arena, .limited(64 * 1024));
-    try std.testing.expect(mem.find(u8, cli_log, "pimdir message add -m gmail:drafts -f draft") != null);
     try std.testing.expect(mem.find(u8, cli_log, "NEVEREST --json -a gmail sync --queue-only") != null);
     try std.testing.expect(mem.find(u8, cli_log, "sync --intents-only") != null);
     try std.testing.expect(mem.find(u8, cli_log, "NEVEREST --json -a gmail sync -c ") != null);
     try std.testing.expect(mem.find(u8, cli_log, "conflict resolve") == null);
     try std.testing.expect(mem.find(u8, cli_log, "--prefer-local") == null);
     try std.testing.expect(mem.find(u8, cli_log, "--prefer-remote") == null);
-    try std.testing.expect(mem.find(u8, cli_log, "-b pimdir message move") != null);
-    try std.testing.expect(mem.find(u8, cli_log, "-b pimdir message delete") != null);
+    const staged = try nv_store.queryJson(arena, "SELECT collection,action,target_collection FROM queue WHERE id>7 ORDER BY id");
+    try std.testing.expect(mem.find(u8, staged, "\"collection\":\"gmail:drafts\",\"action\":\"add\"") != null);
+    try std.testing.expect(mem.find(u8, staged, "\"action\":\"move\",\"target_collection\":\"gmail:all\"") != null);
+    try std.testing.expect(mem.find(u8, staged, "\"action\":\"move\",\"target_collection\":\"gmail:trash\"") != null);
+    try std.testing.expect(mem.find(u8, cli_log, "HIMALAYA") == null);
 
     // Missing config (both xdg_config_home and home_dir empty) -> SendConfigMissing -> HTTP 422
     var no_cfg_nv: server.NeverestBackend = .{

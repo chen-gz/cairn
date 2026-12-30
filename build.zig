@@ -27,8 +27,6 @@ pub fn build(b: *std.Build) void {
         "Bundle zig-out/Cairn.app after building (default: true for native macOS builds)",
     ) orelse (target.query.isNative() and target.result.os.tag == .macos);
 
-    const build_options = b.addOptions();
-    build_options.addOption(bool, "use_iconv", use_iconv);
     // It's also possible to define more custom flags to toggle optional features
     // of this build script using `b.option()`. All defined flags (including
     // target and optimize options) will be listed when running `zig build --help`
@@ -53,35 +51,18 @@ pub fn build(b: *std.Build) void {
         // which requires us to specify a target.
         .target = target,
         .optimize = optimize,
-        .imports = &.{
-            .{ .name = "build_options", .module = build_options.createModule() },
-        },
     });
-    const prepare_sqlite = b.addSystemCommand(&.{"bash"});
-    prepare_sqlite.addFileArg(b.path("tools/prepare_sqlite.sh"));
-    mod.addCSourceFile(.{
-        .file = prepare_sqlite.addOutputFileArg("sqlite3.c"),
-        .flags = &.{
-            "-O2",
-            "-DSQLITE_THREADSAFE=1",
-            "-DSQLITE_OMIT_LOAD_EXTENSION",
-            "-DSQLITE_ENABLE_FTS5",
-        },
-    });
+    const himalaya_dep = b.dependency("himalaya", .{ .target = target, .optimize = optimize, .iconv = use_iconv });
+    mod.addImport("himalaya", himalaya_dep.module("himalaya"));
+    const carillon_dep = b.dependency("carillon", .{ .target = target, .optimize = optimize, .iconv = use_iconv });
+    mod.addImport("carillon", carillon_dep.module("carillon"));
     mod.link_libc = true;
-    if (target.result.os.tag == .linux) mod.linkSystemLibrary("m", .{});
     if (target.result.os.tag == .macos) {
         if (b.option([]const u8, "macos-sdk", "macOS SDK path for explicit macOS targets")) |sdk| {
             mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System", "Library", "Frameworks" }) });
         }
         mod.linkFramework("Security", .{});
         mod.linkFramework("CoreFoundation", .{});
-    }
-    if (use_iconv) {
-        mod.link_libc = true;
-        if (target.result.os.tag.isDarwin()) {
-            mod.linkSystemLibrary("iconv", .{});
-        }
     }
 
     // Here we define an executable. An executable needs to have a root module
@@ -127,8 +108,6 @@ pub fn build(b: *std.Build) void {
     });
 
     const embedded_neverest = b.option([]const u8, "embedded-neverest", "Override the embedded Neverest executable (must support sync --pull-only)");
-    const embedded_himalaya = b.option([]const u8, "embedded-himalaya", "Override the pinned Himalaya executable");
-    const embedded_carillon = b.option([]const u8, "embedded-carillon", "Override the pinned Carillon executable");
 
     const platform = b.fmt("{s}-{s}", .{
         @tagName(target.result.cpu.arch),
@@ -137,25 +116,22 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addAnonymousImport("embedded_neverest", .{
         .root_source_file = prepareEmbeddedCli(b, "neverest", platform, embedded_neverest),
     });
-    exe.root_module.addAnonymousImport("embedded_himalaya", .{
-        .root_source_file = prepareEmbeddedCli(b, "himalaya", platform, embedded_himalaya),
-    });
-    exe.root_module.addAnonymousImport("embedded_carillon", .{
-        .root_source_file = prepareEmbeddedCli(b, "carillon", platform, embedded_carillon),
-    });
 
     // This declares intent for the executable to be installed into the
     // install prefix when running `zig build` (i.e. when executing the default
     // step). By default the install prefix is `zig-out/` but can be overridden
     // by passing `--prefix` or `-p`.
+    const himalaya_step = b.step("himalaya", "Install the standalone native Himalaya CLI");
+    const install_himalaya = b.addInstallArtifact(himalaya_dep.artifact("himalaya"), .{});
+    himalaya_step.dependOn(&install_himalaya.step);
+    const carillon_step = b.step("carillon", "Install the standalone native Carillon CLI");
+    carillon_step.dependOn(&b.addInstallArtifact(carillon_dep.artifact("carillon"), .{}).step);
     const install_exe = b.addInstallArtifact(exe, .{});
     b.getInstallStep().dependOn(&install_exe.step);
 
-    if (target.result.os.tag == .macos) {
-        const app_step = addMacosApp(b, exe, target, bundle_macos_app);
-        if (bundle_macos_app) {
-            b.getInstallStep().dependOn(app_step);
-        }
+    const app_bundle = if (target.result.os.tag == .macos) addMacosApp(b, exe, target) else null;
+    if (bundle_macos_app) {
+        if (app_bundle) |app| b.getInstallStep().dependOn(app.install);
     }
 
     // This creates a top level step. Top level steps have a name and can be
@@ -208,6 +184,38 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&himalaya_dep.builder.top_level_steps.get("test").?.step);
+    test_step.dependOn(&carillon_dep.builder.top_level_steps.get("test").?.step);
+
+    const e2e = b.addExecutable(.{
+        .name = "test-isolated-e2e",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/test_isolated_e2e.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "himalaya", .module = himalaya_dep.module("himalaya") }, .{ .name = "test_tls", .module = carillon_dep.module("test_tls") } },
+        }),
+    });
+    const e2e_run = b.addRunArtifact(e2e);
+    e2e_run.addArg("--server");
+    if (bundle_macos_app and app_bundle != null) {
+        e2e_run.addFileArg(app_bundle.?.directory.path(b, "Contents/MacOS/cairn-server"));
+    } else {
+        e2e_run.addArtifactArg(exe);
+    }
+    e2e_run.addArg("--himalaya");
+    e2e_run.addArtifactArg(himalaya_dep.artifact("himalaya"));
+    e2e_run.addArg("--carillon");
+    e2e_run.addArtifactArg(carillon_dep.artifact("carillon"));
+    if (bundle_macos_app and target.result.os.tag == .macos and target.query.isNative()) {
+        const webview_driver = b.addSystemCommand(&.{ "swiftc", "-O", "-framework", "AppKit", "-framework", "WebKit" });
+        webview_driver.addFileArg(b.path("macos/EmailFrameKeyMonitor.swift"));
+        webview_driver.addFileArg(b.path("macos/tests/WebViewDriver.swift"));
+        webview_driver.addArg("-o");
+        e2e_run.addArg("--webview-driver");
+        e2e_run.addFileArg(webview_driver.addOutputFileArg("webview-driver"));
+    }
+    b.step("test-e2e", "Run the isolated end-to-end test").dependOn(&e2e_run.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
@@ -222,12 +230,16 @@ pub fn build(b: *std.Build) void {
     // and reading its source code will allow you to master it.
 }
 
+const MacosBundle = struct {
+    directory: std.Build.LazyPath,
+    install: *std.Build.Step,
+};
+
 fn addMacosApp(
     b: *std.Build,
     exe: *std.Build.Step.Compile,
     target: std.Build.ResolvedTarget,
-    _: bool,
-) *std.Build.Step {
+) MacosBundle {
     const min_macos_version = "14.0";
     const swift_arch = switch (target.result.cpu.arch) {
         .aarch64 => "arm64",
@@ -245,6 +257,7 @@ fn addMacosApp(
     });
     swift_build.addFileArg(b.path("macos/CairnApp.swift"));
     swift_build.addFileArg(b.path("macos/CairnBackendState.swift"));
+    swift_build.addFileArg(b.path("macos/EmailFrameKeyMonitor.swift"));
     swift_build.addArg("-o");
     const swift_exe = swift_build.addOutputFileArg("Cairn");
 
@@ -326,7 +339,7 @@ fn addMacosApp(
 
     const app_step = b.step("app", "Bundle macOS Cairn.app");
     app_step.dependOn(&install_app.step);
-    return &install_app.step;
+    return .{ .directory = app_dir, .install = &install_app.step };
 }
 
 fn prepareEmbeddedCli(b: *std.Build, name: []const u8, platform: []const u8, source: ?[]const u8) std.Build.LazyPath {

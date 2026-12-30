@@ -25,7 +25,7 @@ jobs:
 
       - name: Run tests
         run: |
-          zig build test -Doptimize=ReleaseSafe --summary all
+          zig build test test-e2e -Doptimize=ReleaseSafe --summary all
           node --test src/web/tests/state.test.cjs
 
       - name: Build and package release archives
@@ -73,7 +73,7 @@ jobs:
 
       - name: Run tests
         run: |
-          zig build test -Doptimize=ReleaseSafe --summary all
+          zig build test test-e2e -Doptimize=ReleaseSafe --summary all
           swiftc macos/CairnBackendState.swift macos/tests/main.swift -o "$RUNNER_TEMP/cairn-native-tests"
           "$RUNNER_TEMP/cairn-native-tests"
 

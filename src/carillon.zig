@@ -1,16 +1,13 @@
-//! Embedded Carillon IMAP IDLE and Microsoft Graph delta watcher supervisor.
-//! Runs `carillon watch --json` against Cairn's generated `carillon/cairn.toml`
-//! (and optional base config.toml), triggering a pull-only inbox sync + SSE
-//! refresh on connection or new messages.
+//! In-process native Carillon watcher supervisor. Network watchers submit
+//! arrival events; a separate scheduler runs inbox-only Neverest pulls.
 const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 
+const native = @import("carillon");
 const neverest = @import("neverest.zig");
 const watcher = @import("watcher.zig");
-
-const max_line_bytes: usize = 64 * 1024;
 
 pub const Supervisor = struct {
     gpa: Allocator,
@@ -18,39 +15,6 @@ pub const Supervisor = struct {
     hub: *watcher.EventHub,
     reload_seq: *std.atomic.Value(u64),
 };
-
-/// Catch up after connecting/reconnecting, and when a watched mailbox gains
-/// a message. Contact, calendar and flag events do not request a mail pull.
-pub fn parseMailPullAccount(arena: Allocator, line: []const u8) ?[]const u8 {
-    const trimmed = mem.trim(u8, line, " \t\r\n");
-    if (trimmed.len == 0 or trimmed[0] != '{') return null;
-    const Collection = struct { name: []const u8 = "" };
-    const Event = struct {
-        event: []const u8 = "",
-        account: []const u8 = "",
-        collection: ?Collection = null,
-        collections: []const Collection = &.{},
-        change: ?struct {
-            kind: []const u8 = "",
-            domain: []const u8 = "",
-        } = null,
-    };
-    const parsed = std.json.parseFromSliceLeaky(Event, arena, trimmed, .{ .ignore_unknown_fields = true }) catch return null;
-    if (parsed.account.len == 0) return null;
-    if (mem.eql(u8, parsed.event, "session-opened")) {
-        for (parsed.collections) |collection| {
-            if (mem.eql(u8, collection.name, "mailbox")) return parsed.account;
-        }
-        return null;
-    }
-    if (!mem.eql(u8, parsed.event, "changed")) return null;
-    const collection = parsed.collection orelse return null;
-    if (!mem.eql(u8, collection.name, "mailbox")) return null;
-    const change = parsed.change orelse return null;
-    if (!mem.eql(u8, change.kind, "item-added")) return null;
-    if (!mem.eql(u8, change.domain, "message")) return null;
-    return parsed.account;
-}
 
 const PullResult = enum { done, busy, retry };
 
@@ -68,189 +32,174 @@ fn triggerPull(gpa: Allocator, store: neverest.Store, hub: *watcher.EventHub, ac
     };
     hub.notify(store.io);
     const report = try std.json.parseFromSliceLeaky(struct { exit_code: u8 }, arena, result, .{ .ignore_unknown_fields = true });
-    // A retryable run may have downloaded only part of the mailbox. Keep the
-    // request pending even though the watcher will not repeat the arrival.
-    return if (report.exit_code == 4) .retry else .done;
+    // A retryable run may have downloaded only part of the mailbox.
+    return switch (report.exit_code) {
+        0, 3 => .done,
+        else => .retry,
+    };
 }
 
-const PendingPull = struct { account: []const u8, due: i64 };
+const PendingPull = struct {
+    account: []const u8,
+    due: i64,
+    generation: u64 = 0,
+};
+const PullQueue = struct {
+    gpa: Allocator,
+    io: Io,
+    mutex: Io.Mutex = .init,
+    pending: std.ArrayList(PendingPull) = .empty,
 
-fn requestPull(gpa: Allocator, pending: *std.ArrayList(PendingPull), account: []const u8, now: i64) !void {
-    for (pending.items) |pull| {
-        if (mem.eql(u8, pull.account, account)) return;
+    fn deinit(self: *PullQueue) void {
+        for (self.pending.items) |pull| self.gpa.free(pull.account);
+        self.pending.deinit(self.gpa);
     }
-    const owned = try gpa.dupe(u8, account);
-    errdefer gpa.free(owned);
-    try pending.append(gpa, .{ .account = owned, .due = now });
-}
 
-fn runPendingPull(sup: Supervisor, pending: *std.ArrayList(PendingPull)) !void {
-    const now = Io.Clock.awake.now(sup.store.io).toSeconds();
-    for (pending.items, 0..) |*pull, index| {
-        if (pull.due > now) continue;
-        const result = try triggerPull(sup.gpa, sup.store, sup.hub, pull.account);
-        const finished = Io.Clock.awake.now(sup.store.io).toSeconds();
-        switch (result) {
-            .done => sup.gpa.free(pending.orderedRemove(index).account),
-            .busy => pull.due = finished + 5,
-            .retry => pull.due = finished + 30,
+    fn receive(context: *anyopaque, event: native.event.Event) !void {
+        const self: *PullQueue = @ptrCast(@alignCast(context));
+        try self.request(event.account, Io.Clock.awake.now(self.io).toSeconds());
+    }
+
+    fn request(self: *PullQueue, account: []const u8, now: i64) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.pending.items) |*pull| {
+            if (mem.eql(u8, pull.account, account)) {
+                // An arrival while a pull is in flight must schedule another
+                // pass, without bypassing an existing retry backoff.
+                pull.generation +%= 1;
+                return;
+            }
         }
-        return;
-    }
-}
-
-fn runOnce(sup: Supervisor, seen_reload: u64) !bool {
-    var arena_state = std.heap.ArenaAllocator.init(sup.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const files = sup.store.configFiles(arena, "carillon") catch return false;
-    if (files.base == null and files.managed == null) return false;
-    if (files.base == null) {
-        const bytes = try Io.Dir.cwd().readFileAlloc(sup.store.io, files.managed.?, arena, .limited(1024 * 1024));
-        if (mem.find(u8, bytes, "[accounts.") == null) return false;
+        const owned = try self.gpa.dupe(u8, account);
+        errdefer self.gpa.free(owned);
+        try self.pending.append(self.gpa, .{ .account = owned, .due = now });
     }
 
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ sup.store.carillon_bin, "--json", "--log-level", "off" });
-    try files.appendArgs(arena, &argv);
-    try argv.appendSlice(arena, &.{"watch"});
-
-    var child = try std.process.spawn(sup.store.io, .{
-        .argv = argv.items,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .ignore,
-    });
-    defer child.kill(sup.store.io);
-
-    const stdout = child.stdout orelse return true;
-    var read_buf: [4096]u8 = undefined;
-    var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(sup.gpa);
-    var pending: std.ArrayList(PendingPull) = .empty;
-    defer {
-        for (pending.items) |pull| sup.gpa.free(pull.account);
-        pending.deinit(sup.gpa);
+    fn due(self: *PullQueue, now: i64) ?PendingPull {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.pending.items) |pull| if (pull.due <= now) return pull;
+        return null;
     }
 
-    std.log.info("carillon watcher started", .{});
-    while (true) {
-        if (sup.reload_seq.load(.acquire) != seen_reload) {
-            std.log.info("carillon configuration changed; restarting watcher", .{});
-            return true;
+    fn finish(self: *PullQueue, started: PendingPull, result: PullResult, now: i64) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.pending.items, 0..) |*pull, index| {
+            if (!mem.eql(u8, pull.account, started.account)) continue;
+            switch (result) {
+                .done => if (pull.generation == started.generation) {
+                    self.gpa.free(self.pending.orderedRemove(index).account);
+                } else {
+                    pull.due = now;
+                },
+                .busy => pull.due = now + 5,
+                .retry => pull.due = now + 30,
+            }
+            return;
         }
-        try runPendingPull(sup, &pending);
-        var pfd = [_]std.posix.pollfd{.{
-            .fd = stdout.handle,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready = std.posix.poll(&pfd, 2000) catch |err| return err;
-        if (ready == 0) continue;
-        if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) break;
-        const n = stdout.readStreaming(sup.store.io, &.{&read_buf}) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return err,
-        };
-        if (n == 0) break;
-        for (read_buf[0..n]) |c| {
-            if (c == '\n') {
-                if (line.items.len > 0) {
-                    var ev_arena = std.heap.ArenaAllocator.init(sup.gpa);
-                    defer ev_arena.deinit();
-                    if (parseMailPullAccount(ev_arena.allocator(), line.items)) |account| {
-                        try requestPull(sup.gpa, &pending, account, Io.Clock.awake.now(sup.store.io).toSeconds());
-                    }
-                    line.clearRetainingCapacity();
-                }
-            } else if (line.items.len < max_line_bytes) {
-                try line.append(sup.gpa, c);
+    }
+
+    /// Call only after the preceding group of watcher tasks has stopped.
+    fn prune(self: *PullQueue, accounts: []const native.Account) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var index: usize = 0;
+        while (index < self.pending.items.len) {
+            const pull = self.pending.items[index];
+            var keep = false;
+            for (accounts) |account| if (mem.eql(u8, account.name, pull.account)) {
+                keep = true;
+                break;
+            };
+            if (keep) {
+                index += 1;
+            } else {
+                self.gpa.free(self.pending.orderedRemove(index).account);
             }
         }
     }
-    _ = child.wait(sup.store.io) catch {};
+};
+
+fn runPendingPull(sup: Supervisor, queue: *PullQueue) !void {
+    const now = Io.Clock.awake.now(sup.store.io).toSeconds();
+    const pull = queue.due(now) orelse return;
+    const result = try triggerPull(sup.gpa, sup.store, sup.hub, pull.account);
+    queue.finish(pull, result, Io.Clock.awake.now(sup.store.io).toSeconds());
+}
+
+fn runOnce(sup: Supervisor, queue: *PullQueue, seen_reload: u64) !bool {
+    var arena_state = std.heap.ArenaAllocator.init(sup.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = sup.store.io;
+    const config = try native.config.Config.load(arena, io, &.{}, sup.store.home_dir, sup.store.xdg_config_home);
+    var accounts: std.ArrayList(native.Account) = .empty;
+    for (try config.names(arena)) |name| {
+        const account = config.account(arena, name) catch |err| {
+            std.log.warn("carillon configuration for '{s}': {s}", .{ name, @errorName(err) });
+            continue;
+        };
+        try accounts.append(arena, account);
+    }
+    queue.prune(accounts.items);
+    if (accounts.items.len == 0) return false;
+    var watchers: Io.Group = .init;
+    defer watchers.cancel(io);
+    const listener: native.Listener = .{ .context = queue, .receive = PullQueue.receive };
+    for (accounts.items) |account| {
+        try watchers.concurrent(io, native.watch, .{ sup.gpa, io, account, listener });
+    }
+    std.log.info("carillon native watcher started for {d} account(s)", .{accounts.items.len});
+    while (sup.reload_seq.load(.acquire) == seen_reload) {
+        try runPendingPull(sup, queue);
+        try Io.sleep(io, .fromSeconds(1), .awake);
+    }
     return true;
 }
 
 pub fn run(sup: Supervisor) void {
-    if (sup.store.carillon_bin.len == 0) return;
+    var queue: PullQueue = .{ .gpa = sup.gpa, .io = sup.store.io };
+    defer queue.deinit();
     var backoff_secs: i64 = 5;
     while (true) {
         const seen = sup.reload_seq.load(.acquire);
-        const had_config = runOnce(sup, seen) catch |err| switch (err) {
+        const had_config = runOnce(sup, &queue, seen) catch |err| switch (err) {
             error.Canceled => return,
             else => blk: {
-                std.log.warn("carillon watcher stopped: {s}", .{@errorName(err)});
+                std.log.warn("carillon supervisor: {s}", .{@errorName(err)});
                 break :blk true;
             },
         };
         if (sup.reload_seq.load(.acquire) != seen) {
             backoff_secs = 5;
-            Io.sleep(sup.store.io, .fromMilliseconds(250), .awake) catch return;
             continue;
         }
-        if (!had_config) {
-            Io.sleep(sup.store.io, .fromSeconds(10), .awake) catch return;
-            continue;
-        }
-        Io.sleep(sup.store.io, .fromSeconds(backoff_secs), .awake) catch return;
-        backoff_secs = @min(backoff_secs * 2, 60);
+        Io.sleep(sup.store.io, .fromSeconds(if (had_config) backoff_secs else 10), .awake) catch return;
+        if (had_config) backoff_secs = @min(backoff_secs * 2, 60);
     }
 }
 
-test "mail watcher schedules a pull on mail arrival or reconnect for IMAP and Graph" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const added =
-        \\{"event":"changed","account":"gmail","collection":{"name":"mailbox","value":"INBOX"},"change":{"kind":"item-added","domain":"message","id":"42"}}
-    ;
-    try std.testing.expectEqualStrings("gmail", parseMailPullAccount(arena, added).?);
-
-    const flag_ev =
-        \\{"event":"changed","account":"gmail","collection":{"name":"mailbox","value":"INBOX"},"change":{"kind":"flag-added","domain":"message","id":"42","flag":"\\Seen"}}
-    ;
-    try std.testing.expect(parseMailPullAccount(arena, flag_ev) == null);
-
-    const opened =
-        \\{"event":"session-opened","account":"icloud","backend":"imap","method":"idle","collections":[{"name":"mailbox","value":"INBOX"}]}
-    ;
-    try std.testing.expectEqualStrings("icloud", parseMailPullAccount(arena, opened).?);
-
-    const graph_opened =
-        \\{"event":"session-opened","account":"outlook","backend":"msgraph","method":"poll","collections":[{"name":"mailbox","value":"inbox"}]}
-    ;
-    try std.testing.expectEqualStrings("outlook", parseMailPullAccount(arena, graph_opened).?);
-    const graph_added =
-        \\{"event":"changed","account":"outlook","collection":{"name":"mailbox","value":"inbox"},"change":{"kind":"item-added","domain":"message","id":"AAMk"}}
-    ;
-    try std.testing.expectEqualStrings("outlook", parseMailPullAccount(arena, graph_added).?);
-    const calendar_added =
-        \\{"event":"changed","account":"outlook","collection":{"name":"calendar","value":"Calendar"},"change":{"kind":"item-added","domain":"event","id":"AAMk"}}
-    ;
-    try std.testing.expect(parseMailPullAccount(arena, calendar_added) == null);
-
-    try std.testing.expect(parseMailPullAccount(arena, "not json") == null);
-    try std.testing.expect(parseMailPullAccount(arena, "") == null);
-}
-
-test "mail watcher coalesces arrivals while retaining other accounts' pulls" {
-    const gpa = std.testing.allocator;
-    var pending: std.ArrayList(PendingPull) = .empty;
-    defer {
-        for (pending.items) |pull| gpa.free(pull.account);
-        pending.deinit(gpa);
-    }
-    try requestPull(gpa, &pending, "outlook", 10);
-    pending.items[0].due = 40; // A failed pull is waiting for its retry.
-    try requestPull(gpa, &pending, "outlook", 12);
-    try requestPull(gpa, &pending, "gmail", 13);
-    try std.testing.expectEqual(@as(usize, 2), pending.items.len);
-    try std.testing.expectEqual(@as(i64, 40), pending.items[0].due);
-    try std.testing.expectEqualStrings("gmail", pending.items[1].account);
-    try std.testing.expectEqual(@as(i64, 13), pending.items[1].due);
+test "mail watcher coalesces arrivals, preserves backoff and catches arrivals during a pull" {
+    var queue: PullQueue = .{ .gpa = std.testing.allocator, .io = std.testing.io };
+    defer queue.deinit();
+    try queue.request("outlook", 10);
+    const first = queue.due(10).?;
+    queue.finish(first, .retry, 10);
+    try queue.request("outlook", 12);
+    try queue.request("gmail", 13);
+    try std.testing.expectEqual(@as(usize, 2), queue.pending.items.len);
+    try std.testing.expectEqual(@as(i64, 40), queue.pending.items[0].due);
+    const gmail = queue.due(13).?;
+    try std.testing.expectEqualStrings("gmail", gmail.account);
+    try queue.request("gmail", 14);
+    queue.finish(gmail, .done, 15);
+    const again = queue.due(15).?;
+    try std.testing.expectEqualStrings("gmail", again.account);
+    queue.finish(again, .done, 16);
+    try std.testing.expect(queue.due(16) == null);
+    try std.testing.expectEqual(@as(usize, 1), queue.pending.items.len);
 }
 
 test "mail watcher retains an inbox pull when a foreground sync is running" {
@@ -265,16 +214,14 @@ test "mail watcher retains an inbox pull when a foreground sync is running" {
         .hub = &hub,
         .reload_seq = &reload,
     };
-    var pending: std.ArrayList(PendingPull) = .empty;
-    defer {
-        for (pending.items) |pull| gpa.free(pull.account);
-        pending.deinit(gpa);
-    }
+    var queue: PullQueue = .{ .gpa = gpa, .io = io };
+    defer queue.deinit();
     const now = Io.Clock.awake.now(io).toSeconds();
-    try requestPull(gpa, &pending, "outlook", now);
-    try runPendingPull(sup, &pending);
+    const listener: native.Listener = .{ .context = &queue, .receive = PullQueue.receive };
+    try listener.emit(.{ .account = "outlook", .backend = .msgraph, .mailbox = "inbox", .kind = .session_opened });
+    try runPendingPull(sup, &queue);
     try std.testing.expect(sync_running.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 1), pending.items.len);
-    try std.testing.expect(pending.items[0].due >= now + 5);
+    try std.testing.expectEqual(@as(usize, 1), queue.pending.items.len);
+    try std.testing.expect(queue.pending.items[0].due >= now + 5);
     try std.testing.expectEqual(@as(u64, 1), hub.current(io));
 }

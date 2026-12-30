@@ -3,7 +3,7 @@
 Zig HTTP REST API, MIME parser, and embedded single-page Web UI built on top of a local **Neverest** `pimdir` store (`~/.local/state/neverest`). Cairn supports email, synchronized contacts, and calendar browsing.
 
 - **Reads** query `pimdir.db` using statically linked SQLite in read-only mode (with a 5-second busy timeout) and parse raw RFC 5322 email blobs directly from `objects/` using `src/mime.zig`.
-- **Writes** are never applied to `pimdir.db` directly; they are staged into Neverest's `queue` table via `himalaya --json` and pushed/applied by `neverest --json sync` (with credentials managed in macOS Keychain).
+- **Writes** are staged into Neverest's `queue` table by the native Zig Himalaya library and pushed/applied by `neverest --json sync` (with credentials managed by the platform credential store).
 - **Pending flags** from `queue` (`action = 'set-flags'`) are replayed in `id ASC` order so `/accounts`, `/mailboxes`, `/emails`, and `/emails/{id}` stay consistent across page reloads before Sync.
 
 ## Prerequisites
@@ -16,9 +16,10 @@ Zig HTTP REST API, MIME parser, and embedded single-page Web UI built on top of 
 ## Structure
 
 - `src/root.zig` — Public library module (`cairn`) exporting `neverest`, `mime`, `watcher`, and `server`
-- `src/neverest.zig` — Neverest `pimdir` store reader (read-only SQLite + `objects/` blob loader + `queue` flag overlay & detail enrichment), `himalaya` write queue wrappers, and `neverest sync` runner
+- `src/neverest.zig` — Neverest `pimdir` store reader (read-only SQLite + `objects/` blob loader + `queue` flag overlay & detail enrichment), native Himalaya library integration, and `neverest sync` runner
 - `src/mime.zig` — Pure Zig RFC 5322 / MIME parser (folded headers, RFC 2047 `Q`/`B` decoding, multipart traversal, `base64` / `quoted-printable`, attachment metadata)
 - `src/watcher.zig` — Background `pimdir.db` / `pimdir.db-wal` file watcher (`kqueue` on macOS, `inotify` on Linux, stat fallback) and `EventHub` SSE broadcaster
+- `carillon/` and `src/carillon.zig` — Native IMAP IDLE and Microsoft Graph inbox monitoring, with a coalescing pull-only sync scheduler
 - `src/server.zig` — Concurrent HTTP REST API server (`std.http.Server` with bounded worker threads, poll-based socket timeouts, SSE `/events` stream, CSRF/Origin checks, non-loopback auth guard, keep-alive body draining)
 - `src/web/` — Split frontend assets embedded directly into the Zig binary with zero build tooling:
   - `src/web/index.html` — Page skeleton and modals
@@ -27,7 +28,7 @@ Zig HTTP REST API, MIME parser, and embedded single-page Web UI built on top of 
   - `src/web/js/` — Ordered JS modules (`01-core.js` .. `09-settings-init.js`) comptime-joined into `/assets/app.js`
 - `src/main.zig` — Server executable configured via CLI flags or environment variables
 - `src/tests.zig` — Cross-module integration tests (SQLite store, MIME, HTTP server round-trip, `EventHub`, and embedded web asset checks)
-- `macos/` — Native macOS desktop app sources (`CairnApp.swift`, `CairnBackendState.swift`, `generate_icon.swift`) built directly by `build.zig` with Swift, AppKit, `WKWebView`, and `UserNotifications`
+- `macos/` — Native macOS desktop app sources built directly by `build.zig` with Swift, AppKit, `WKWebView`, and `UserNotifications`
 
 ## Build & Test
 
@@ -42,7 +43,31 @@ swiftc macos/CairnBackendState.swift macos/tests/main.swift -o /tmp/cairn-native
 /tmp/cairn-native-tests
 ```
 
-Every build embeds Neverest v1.0.0 with Cairn's [pull-only patch](tools/patches/neverest-pull-only.patch), Himalaya v3.0.0 and Carillon v1.0.0 for the target architecture (ARM64 or x86_64 on macOS and Linux). Neverest is built from the pinned upstream commit with Cargo's locked dependencies. Himalaya and Carillon come from their SHA-256-verified official release archives. Zig caches all three executables. Overrides are available through `-Dembedded-neverest=/path/to/neverest`, `-Dembedded-himalaya=/path/to/himalaya`, and `-Dembedded-carillon=/path/to/carillon`. The Neverest override must support `sync --pull-only`. The resulting single binary works without Rust, Nix or the CLI programs installed at runtime. SQLite 3.53.4 is also compiled from its pinned official amalgamation into Cairn.
+Every build embeds Neverest v1.0.0 with Cairn's [pull-only patch](tools/patches/neverest-pull-only.patch) for the target architecture (ARM64 or x86_64 on macOS and Linux). Neverest is built from the pinned upstream commit with Cargo's locked dependencies. An override is available through `-Dembedded-neverest=/path/to/neverest` and must support `sync --pull-only`. The native [Himalaya](himalaya/README.md) and [Carillon](carillon/README.md) subprojects and SQLite 3.53.4 (from its pinned official amalgamation) are compiled directly into Cairn. The resulting single binary works without Rust, Nix or installed CLI programs at runtime.
+
+Build the optional standalone native tools with `zig build himalaya` or `zig build carillon`. Both use Cairn's account configuration.
+
+### Isolated end-to-end test
+
+Run the Zig end-to-end test using the bundled [io-pimdir 1.0.0 storage schema](tools/test_fixtures/io-pimdir-1.0.0/0001_init.sql):
+
+```sh
+zig build test-e2e
+# For a CLI-only build:
+zig build test-e2e -Dmacos-app=false
+```
+
+The build step compiles Cairn, the standalone Himalaya and Carillon CLIs, and the Zig test harness. The test uses the macOS app's bundled backend from the build cache by default on a free loopback port with temporary HOME, XDG directories and a generated API token. It exercises the following with disposable databases and fake credentials.
+
+- API authorization, mail reading, flag changes, archive/trash, drafts, queued sends, cancellation and real Neverest offline queue processing.
+- Native IMAP IDLE and reconnection, including a message arriving while the connection is down.
+- Simultaneous Outlook Graph and IMAP background receiving through real Neverest, with pending local operations preserved in both accounts. The Graph fixture uses a loopback CONNECT proxy and its own temporary certificate authority.
+- Concurrent queue updates, abrupt backend restart, rollback of an interrupted database transaction, and recovery of queued message bodies.
+- On macOS, the real web application in a disposable WKWebView, with the native keyboard routing exercised using synthetic events in its own window.
+
+The Zig unit tests also exercise implicit IMAP TLS, STARTTLS, certificate rejection, downgrade protection, expired OAuth credentials, Graph delta recovery and throttling. TLS fixtures require `openssl` and a system OpenSSL or LibreSSL library during testing. Test certificates are generated on demand and trusted only inside the fixture. The tests stop their process groups and remove the temporary directories when finished.
+
+GitHub Actions runs `zig build test test-e2e -Doptimize=ReleaseSafe --summary all` on Linux, macOS ARM64 and macOS Intel on pushes and pull requests, and as part of the release jobs.
 
 ## Run
 
@@ -60,19 +85,17 @@ Binding to a non-loopback host (e.g. `0.0.0.0`) requires an API token. Loopback 
 
 ### Storage and Configuration Directories
 
-A complete Cairn installation uses five persistent directories by default on Linux and macOS. The embedded Neverest and Himalaya executables share one local mail store.
+A complete Cairn installation uses three persistent directories by default on Linux and macOS. Neverest and the native Himalaya library share one local mail store.
 
 | Default directory | Contents | Purpose |
 | --- | --- | --- |
-| `~/.config/cairn/` | `api-token`, `config.json`, `accounts.local.json`, optional `credentials/` | Shared API token and declarative or locally initialized accounts. Fallback credential files use permissions `0600`. |
+| `~/.config/cairn/` | `api-token`, `config.json`, `accounts.local.json`, optional `credentials/`, `himalaya/`, `carillon/` | Shared API token, declarative or locally initialized accounts, and native tool settings. Fallback credential files use permissions `0600`. |
 | `~/.config/neverest/` | `config.toml`, generated `cairn.toml` | Neverest account configuration, including remote mail servers, authentication and sync settings. |
-| `~/.config/himalaya/` | `config.toml`, generated `cairn.toml` | Himalaya account configuration, sender identity and the local pimdir backend used for queued mail operations. |
-| `~/.config/carillon/` | `config.toml`, generated `cairn.toml` | IMAP and Graph background mailbox watcher configuration. |
 | `~/.local/state/neverest/` | `pimdir.db`, `objects/` and other Neverest-managed files | Shared mail, contact and calendar data, message bodies, local drafts, queued changes and synchronization state. |
 
 The mail store may also contain SQLite sidecar files (`pimdir.db-wal`, `pimdir.db-shm`), index files, lock files and the `local/` directory. Keep the entire store together so that its database, queued operations and message objects stay consistent. Account credentials are managed by the authentication methods configured in Neverest.
 
-To use a custom layout, set an absolute `XDG_CONFIG_HOME` for the four configuration directories. Cairn's own directory (`api-token`, `config.json`, `accounts.local.json`, and `credentials/`) strictly uses `$XDG_CONFIG_HOME/cairn/` when `XDG_CONFIG_HOME` is absolute (otherwise `~/.config/cairn/`). For Neverest, Himalaya and Carillon, the account config lookup checks `$XDG_CONFIG_HOME/<tool>/config.toml` first and falls back to `~/.config/<tool>/config.toml` when the file is missing. Set `--store <path>` or `NEVEREST_STORE` to override the mail store. Cairn's default mail store is fixed at `~/.local/state/neverest`, regardless of `XDG_STATE_HOME`.
+To use a custom layout, set an absolute `XDG_CONFIG_HOME`. Cairn uses `$XDG_CONFIG_HOME/cairn/` when it is absolute (otherwise `~/.config/cairn/`). Himalaya and Carillon read their optional `config.toml` and generated `cairn.toml` inside `cairn/himalaya/` and `cairn/carillon/`. On the first startup, Cairn imports legacy standalone tool configuration files into these directories using owner-only permissions and preserves the original files. Manage future declarative account settings through Cairn's `config.json`. Neverest's account config continues to check `$XDG_CONFIG_HOME/neverest/config.toml` and falls back to `~/.config/neverest/config.toml`. Set `--store <path>` or `NEVEREST_STORE` to override the mail store. Cairn's default mail store is fixed at `~/.local/state/neverest`, regardless of `XDG_STATE_HOME`.
 
 For each account, both tools must use the same store path and account name as Cairn. For example, include the following settings in the existing account configurations.
 
@@ -83,7 +106,7 @@ For each account, both tools must use the same store path and account name as Ca
 store.root = "~/.local/state/neverest"
 ```
 
-`~/.config/himalaya/config.toml`
+`~/.config/cairn/himalaya/config.toml`
 
 ```toml
 [accounts.gmail]
@@ -92,7 +115,7 @@ pimdir.root = "~/.local/state/neverest"
 pimdir.account = "gmail"
 ```
 
-Cairn checks the resolved paths before invoking either tool. Dotted keys and account subtables are supported.
+Cairn checks the resolved paths before synchronizing or staging mail operations. Dotted keys and account subtables are supported.
 
 ### Account Setup
 
@@ -100,14 +123,14 @@ On first launch, Cairn opens **Set up email account**. Choose a provider and ent
 
 Gmail also supports OAuth sign-in. Outlook.com and Microsoft 365 accounts use OAuth and Microsoft Graph for mail, sending, contacts and calendars.
 
-Cairn generates the Neverest provider settings and Himalaya's pimdir account and mailbox aliases, initializes the shared store with Neverest, and declares the mailboxes. A freshly added first account begins its initial mail synchronization automatically. Existing accounts can be added or initialized through **Settings → Accounts**.
+Cairn generates the Neverest provider settings, Himalaya's pimdir account and mailbox aliases, and Carillon's inbox watcher from the same account definition. It initializes the shared store with Neverest and declares the mailboxes. A freshly added first account begins its initial mail synchronization automatically. Existing accounts can be added or initialized through **Settings → Accounts**.
 
 The UI stores account definitions in `~/.config/cairn/accounts.local.json` and saves app passwords using the platform's credential store.
 
 - macOS uses the default Keychain (normally the login Keychain) through Security.framework. Neverest retrieves the password with `/usr/bin/security find-generic-password`.
 - Linux uses the desktop Secret Service through `secret-tool` (from libsecret) when available. On systems without a Secret Service, Cairn saves passwords in individual owner-only files under `~/.config/cairn/credentials/`. Locked or inaccessible keyrings produce a setup error.
 
-Cairn combines saved definitions with the optional declarative `config.json` and generates `cairn.toml` for each embedded CLI. Generated Neverest configuration stores password retrieval commands for its authenticated sources. Existing `config.toml` files, including Nix-managed symlinks, are loaded first and the generated file second.
+Cairn combines saved definitions with the optional declarative `config.json` and generates `cairn.toml` for Neverest, Carillon and the native Himalaya library. The native tools' generated files live inside Cairn's configuration directory. Generated Neverest configuration stores password retrieval commands for its authenticated sources. Existing `config.toml` files are loaded first and the generated file second.
 
 ### Contacts and Calendar
 
@@ -144,7 +167,7 @@ Register your own OAuth application with the provider.
 
 The callback defaults to the actual Cairn listening port. For a reverse proxy, set the exact registered `redirect_uri` to `https://your-host/oauth/callback` and add the hostname to Cairn's allowed hosts. OAuth authorization uses PKCE and single-use state. The callback is accessible to the provider without Cairn's API token; initiating and polling an authorization require the API token.
 
-The platform Keychain or Secret Service holds a per-account encryption key (services `com.cairn.oauth.google.key` and `com.cairn.oauth.microsoft.key`). The authenticated-encrypted OAuth record is atomically saved under `$XDG_CONFIG_HOME/cairn/credentials/oauth-*.token`. Linux without an available secret service uses an owner-only fallback file. Cairn's embedded CLIs obtain fresh access tokens via its own `--oauth-token <gmail|outlook> <email>` helper. Refresh token rotation and concurrent refreshes are handled automatically.
+The platform Keychain or Secret Service holds a per-account encryption key (services `com.cairn.oauth.google.key` and `com.cairn.oauth.microsoft.key`). The authenticated-encrypted OAuth record is atomically saved under `$XDG_CONFIG_HOME/cairn/credentials/oauth-*.token`. Linux without an available secret service uses an owner-only fallback file. Neverest and the native Carillon watcher obtain fresh access tokens via Cairn's `--oauth-token <gmail|outlook> <email>` helper. Refresh token rotation and concurrent refreshes are handled automatically.
 
 Gmail OAuth preserves its existing IMAP collection IDs. Outlook uses the Microsoft Graph backend; Neverest discovers its folders, sends mail via Graph and optionally synchronizes contacts and calendars.
 
@@ -192,7 +215,7 @@ An externally managed OAuth flow may instead set `oauth_token_command` to a prog
 
 #### Declarative Nix / Home Manager configuration
 
-Define accounts in `$XDG_CONFIG_HOME/cairn/config.json` (default `~/.config/cairn/config.json`). Cairn reads the file on startup, regenerates both CLI configuration files, and initializes declared accounts that have no local mailboxes. The shared store follows Cairn's `--store` / `NEVEREST_STORE` setting.
+Define accounts in `$XDG_CONFIG_HOME/cairn/config.json` (default `~/.config/cairn/config.json`). Cairn reads the file on startup, regenerates the Neverest, Himalaya and Carillon configuration files, and initializes declared accounts that have no local mailboxes. The shared store follows Cairn's `--store` / `NEVEREST_STORE` setting.
 
 ```nix
 {
@@ -252,19 +275,19 @@ The Web UI remembers tokens entered in a browser using per-origin local storage.
 
 Additional automatically managed storage includes the following.
 
-- **Temporary executables:** `$TMPDIR/cairn-tools-<random>/` (fallback: `/tmp`) holds the extracted Neverest, Himalaya and Carillon binaries during execution. The macOS App creates its own temporary `cairn-server-<UUID>/` directory for these files and `server.log`.
+- **Temporary executable:** `$TMPDIR/cairn-tools-<random>/` (fallback: `/tmp`) holds the extracted Neverest binary during execution. The macOS App creates its own temporary `cairn-server-<UUID>/` directory for these files and `server.log`.
 - **macOS preferences:** `~/Library/Preferences/com.cairn.desktop.plist` stores native preferences, including the allowed HTTP hosts, menu bar icon and window frame.
 - **Web UI data:** The browser or macOS WebKit manages local storage for themes, layout, saved browser tokens and compose autosaves. On macOS this includes `~/Library/WebKit/com.cairn.desktop/` and system-managed cache and HTTP storage directories.
 
 ### Background mail receiving
 
-The embedded Carillon watcher uses IMAP IDLE for Gmail and iCloud and polls Outlook's Microsoft Graph inbox delta endpoint every 60 seconds. Connecting, reconnecting, or detecting a new message requests a Neverest `sync --pull-only` of the account's inbox. The actual collection role identifies the inbox, including localized Outlook folder names. New messages are downloaded to the shared store and the web UI and macOS App receive a refresh event. If another sync is running or a download needs a retry, the background pull stays pending until it can run again.
+The native Carillon watcher uses authenticated IMAP IDLE for Gmail and iCloud, with a polling fallback, and polls Outlook's Microsoft Graph inbox delta endpoint for new messages every 60 seconds. Connecting, reconnecting, or detecting a new message requests a Neverest `sync --pull-only` of the account's inbox. The actual collection role identifies the inbox, including localized Outlook folder names. New messages are downloaded to the shared store and the web UI and macOS App receive a refresh event. If another sync is running or a download needs a retry, the background pull stays pending until it can run again.
 
 Background pulls leave the shared local action queue intact, and never send queued messages or push local changes such as read flags, moves and deletions. Pending and parked queue entries remain available for the normal **Sync** action. For OAuth accounts, automatic receiving uses the same token helper and refreshes credentials as needed.
 
 ## Desktop App (macOS)
 
-Cairn includes a native macOS desktop app (`zig-out/Cairn.app`) built with Swift + AppKit + `WKWebView` and bundling a single ReleaseSafe `cairn-server` binary with embedded Neverest, Himalaya and Carillon executables.
+Cairn includes a native macOS desktop app (`zig-out/Cairn.app`) built with Swift + AppKit + `WKWebView` and bundling a single ReleaseSafe `cairn-server` binary with embedded Neverest and the compiled-in Himalaya and Carillon libraries.
 
 ### Build & Install
 
@@ -277,7 +300,7 @@ open zig-out/Cairn.app
 cp -R zig-out/Cairn.app /Applications/
 ```
 
-The desktop build uses the same pinned CLI binaries (`neverest`, `himalaya`, and `carillon`) as `zig build`. Pass `-Dembedded-neverest`, `-Dembedded-himalaya`, or `-Dembedded-carillon` to override any source. The resulting app extracts these tools into a private temporary directory at launch and invokes them by absolute path. No Nix installation or CLI packages are needed at runtime. Existing Cairn configuration, mail store, and credentials are still used.
+The desktop build uses the same compiled-in Himalaya and Carillon libraries and embedded Neverest binary as `zig build`. Pass `-Dembedded-neverest` to override Neverest. The resulting app extracts Neverest into a private temporary directory at launch and invokes it by absolute path. No Nix installation or CLI packages are needed at runtime. Existing Cairn configuration, mail store, and credentials are still used.
 
 For a reverse proxy serving Cairn.app, open **Cairn → Remote Access…**, enter the public hostname and restart the app. The **Copy API Token** menu item copies the token for browser sign-in. The app generates a token once and reuses it across restarts and updates. It is stored at `$XDG_CONFIG_HOME/cairn/api-token` (default `~/.config/cairn/api-token`) with permissions `0600`.
 
@@ -355,14 +378,14 @@ All `/accounts/{name}/...` routes also accept `?account=<name>` on the non-prefi
 | `GET` | `/mailboxes?account=<name>` | List mailboxes with total and unread counts |
 | `GET` | `/emails?account=<name>&mailbox=INBOX&limit=20&offset=0&q=<query>&scope=mailbox\|account\|all\|inboxes` | List/search email summaries globally across `pimdir.db` (`scope=inboxes` merges all accounts' `INBOX`) |
 | `GET` | `/emails/{id}?account=<name>&mailbox=<mb>` | Read full parsed email (`?mailbox=` disambiguates multi-label Gmail IDs; returns `409` if ambiguous) |
-| `POST` | `/accounts/{name}/emails/{id}/flags` | Stage flag changes via `himalaya pimdir flag add/remove` (`{"mailbox":"INBOX","add":["\\Seen"],"remove":[]}`) |
-| `POST` | `/accounts/{name}/emails/{id}/move` | Stage message move via `himalaya -b pimdir message move` (`{"from":"INBOX","to":"Archive"}`) |
-| `DELETE` | `/accounts/{name}/emails/{id}?mailbox=<mb>` | Stage message deletion (trash-first) via `himalaya -b pimdir message delete` (`?mailbox=` is required) |
-| `POST` | `/accounts/{name}/send` | Queue outbound email via `himalaya pimdir message send` (`{"to","cc","subject","body","in_reply_to","references"}`) |
-| `POST` | `/accounts/{name}/drafts` | Stage draft email in Drafts mailbox via `himalaya pimdir message add -f draft` (`to` is optional) |
+| `POST` | `/accounts/{name}/emails/{id}/flags` | Stage flag changes via the native Himalaya library (`{"mailbox":"INBOX","add":["\\Seen"],"remove":[]}`) |
+| `POST` | `/accounts/{name}/emails/{id}/move` | Stage message move via the native Himalaya library (`{"from":"INBOX","to":"Archive"}`) |
+| `DELETE` | `/accounts/{name}/emails/{id}?mailbox=<mb>` | Stage message deletion (trash-first) via the native Himalaya library (`?mailbox=` is required) |
+| `POST` | `/accounts/{name}/send` | Queue outbound email via the native Himalaya library (`{"to","cc","subject","body","in_reply_to","references"}`) |
+| `POST` | `/accounts/{name}/drafts` | Stage draft email in Drafts mailbox via the native Himalaya library (`to` is optional) |
 | `GET` | `/accounts/{name}/queue` | List pending/parked/refused local writes with exact flag diffs, move targets, recipients & `has_body` |
 | `GET` | `/accounts/{name}/queue/{row}` | Inspect the parsed headers/body of a queued send or draft email (accepts numeric row or himalaya handle) |
-| `DELETE` | `/accounts/{name}/queue/{row}` | Cancel a queued/parked action via `himalaya pimdir queue cancel -y` |
+| `DELETE` | `/accounts/{name}/queue/{row}` | Cancel a queued/parked action via the native Himalaya library |
 
 ## Limitations
 

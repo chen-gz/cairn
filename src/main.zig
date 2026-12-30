@@ -337,12 +337,8 @@ pub fn main(init: std.process.Init) !void {
             var dir = try Io.Dir.openDirAbsolute(io, directory, .{});
             defer dir.close(io);
             try extractExecutable(io, dir, "neverest", @embedFile("embedded_neverest"));
-            try extractExecutable(io, dir, "himalaya", @embedFile("embedded_himalaya"));
-            try extractExecutable(io, dir, "carillon", @embedFile("embedded_carillon"));
             var embedded_cfg = cfg;
             embedded_cfg.neverest_bin = try std.fs.path.join(arena, &.{ directory, "neverest" });
-            embedded_cfg.himalaya_bin = try std.fs.path.join(arena, &.{ directory, "himalaya" });
-            embedded_cfg.carillon_bin = try std.fs.path.join(arena, &.{ directory, "carillon" });
             try cairn.server.run(gpa, io, embedded_cfg);
         },
     }

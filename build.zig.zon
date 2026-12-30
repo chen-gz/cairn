@@ -32,6 +32,8 @@
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
+        .himalaya = .{ .path = "himalaya" },
+        .carillon = .{ .path = "carillon" },
         // See `zig fetch --save <url>` for a command-line interface for adding dependencies.
         //.example = .{
         //    // When updating this field to a new URL, be sure to delete the corresponding
@@ -75,7 +77,11 @@
         "tools/prepare_embedded_cli.sh",
         "tools/build_neverest.sh",
         "tools/patches/neverest-pull-only.patch",
-        "tools/prepare_sqlite.sh",
+        "tools/test_isolated_e2e.zig",
+        "tools/test_fixtures",
+        "himalaya",
+        "carillon",
+        "macos",
         // For example...
         //"LICENSE",
         //"README.md",

@@ -240,16 +240,6 @@ final class EmailNotificationMonitor: NSObject, URLSessionDataDelegate {
 
 private let showMenuBarIconKey = "showMenuBarIcon"
 
-final class QuietWKWebView: WKWebView {
-    override func cancelOperation(_ sender: Any?) {
-        // Silence macOS NSBeep when Esc is handled in JS inside focused inputs.
-    }
-
-    override func noResponder(for eventSelector: Selector) {
-        // Avoid system error beeps on unhandled key commands (e.g. Esc / custom shortcuts).
-    }
-}
-
 final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
@@ -270,9 +260,7 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
     private let notificationTracker = InboxNotificationTracker()
     private var pendingOpenEmail: [String: Any]?
     private var webViewLoaded = false
-    private var emailFrameFocused = false
-    private var frameKeyMonitor: Any?
-    private var replayingFrameKey = false
+    private var emailFrameKeys: EmailFrameKeyMonitor?
     private var statusItem: NSStatusItem?
     private var statusSummaryItem: NSMenuItem?
     private var statusSyncItem: NSMenuItem?
@@ -307,7 +295,7 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         setupNotifications()
         setupMenus()
         setupWindow()
-        installFrameKeyMonitor()
+        emailFrameKeys = EmailFrameKeyMonitor(window: window, webView: webView)
         applyMenuBarVisibility()
         bootServerAndLoad()
     }
@@ -326,9 +314,7 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
 
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
-        if let monitor = frameKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-        }
+        emailFrameKeys?.stop()
         notificationMonitor?.stop()
         notificationMonitor = nil
         if let proc = serverProcess, proc.isRunning {
@@ -391,59 +377,6 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-    }
-
-    private func installFrameKeyMonitor() {
-        frameKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
-            guard let self = self,
-                  self.emailFrameFocused, !self.replayingFrameKey,
-                  event.window === self.window,
-                  self.window.isKeyWindow,
-                  let responder = self.window.firstResponder as? NSView,
-                  responder === self.webView || responder.isDescendant(of: self.webView)
-            else { return event }
-
-            let modifiers = event.modifierFlags
-            let characters = event.charactersIgnoringModifiers ?? ""
-            // Leave native editing and system shortcuts (including Cmd+C) to WebKit.
-            if modifiers.contains(.option) { return event }
-            if modifiers.contains(.command) && characters.lowercased() != "k" { return event }
-            if modifiers.contains(.control) && !["h", "l", "k"].contains(characters.lowercased()) { return event }
-
-            let specialKeys: [UInt16: String] = [
-                36: "Enter", 53: "Escape", 125: "ArrowDown", 126: "ArrowUp"
-            ]
-            let key = specialKeys[event.keyCode] ?? characters
-            guard !key.isEmpty else { return event }
-            let code: String
-            if specialKeys[event.keyCode] != nil {
-                code = key
-            } else if key.count == 1, key.lowercased().range(of: "^[a-z]$", options: .regularExpression) != nil {
-                code = "Key" + key.uppercased()
-            } else {
-                code = ""
-            }
-            let detail: [String: Any] = [
-                "type": event.type == .keyDown ? "keydown" : "keyup",
-                "key": key, "code": code,
-                "metaKey": modifiers.contains(.command),
-                "ctrlKey": modifiers.contains(.control),
-                "shiftKey": modifiers.contains(.shift),
-                "altKey": false,
-                "repeat": event.type == .keyDown && event.isARepeat
-            ]
-            guard let data = try? JSONSerialization.data(withJSONObject: detail),
-                  let json = String(data: data, encoding: .utf8) else { return event }
-
-            self.webView.evaluateJavaScript("window.__cairnHandleEmailFrameKey?.(\(json)) ?? false") { [weak self] result, _ in
-                guard let self = self, (result as? Bool) != true, self.window.isKeyWindow else { return }
-                // Replay only keys which the main page did not consume.
-                self.replayingFrameKey = true
-                NSApp.sendEvent(event)
-                self.replayingFrameKey = false
-            }
-            return nil
-        }
     }
 
     private func setupMenus() {
@@ -636,7 +569,7 @@ final class CairnAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDeleg
                 self.showMenuBarIcon = enabled
             }
         } else if action == "emailFrameFocus", let focused = body["focused"] as? Bool {
-            emailFrameFocused = focused
+            emailFrameKeys?.focused = focused
         } else if action == "openEmailLink",
                   let origin = message.frameInfo.request.url, isLocalURL(origin),
                   let raw = body["url"] as? String, let url = externalEmailURL(raw) {

@@ -5,7 +5,7 @@ const Allocator = mem.Allocator;
 
 const mime = @import("mime.zig");
 const account_config = @import("account_config.zig");
-const process_stdin = @import("process_stdin.zig");
+const himalaya = @import("himalaya");
 pub const sqlite = @import("sqlite.zig");
 const rfc5322 = @import("rfc5322.zig");
 const toml_util = @import("toml_util.zig");
@@ -171,8 +171,6 @@ pub const Store = struct {
     xdg_config_home: []const u8 = "",
     home_dir: []const u8 = "",
     neverest_bin: []const u8 = "neverest",
-    himalaya_bin: []const u8 = "himalaya",
-    carillon_bin: []const u8 = "carillon",
     write_mutex: ?*Io.Mutex = null,
     sync_running: ?*std.atomic.Value(bool) = null,
     db_pool: ?*sqlite.Pool = null,
@@ -733,44 +731,22 @@ pub const Store = struct {
         return @import("sync_result.zig").encode(arena, exit_code, res.stdout, res.stderr);
     }
 
-    fn runHimalayaRaw(self: Store, arena: Allocator, account: []const u8, sub_args: []const []const u8) !CmdResult {
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.append(arena, self.himalaya_bin);
-        try argv.append(arena, "--json");
-        try argv.append(arena, "-a");
-        try argv.append(arena, account);
-        const config = try self.configFiles(arena, "himalaya");
-        try self.validateStoreConfig(arena, config, account, "himalaya");
-        try config.appendArgs(arena, &argv);
-        try argv.appendSlice(arena, sub_args);
-
-        const res = try std.process.run(arena, self.io, .{
-            .argv = argv.items,
-            .stdout_limit = .limited(max_sync_output),
-            .stderr_limit = .limited(1024 * 1024),
-            .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
-        });
-        const exit_code: u8 = switch (res.term) {
-            .exited => |c| c,
-            else => 255,
+    pub fn himalayaConfig(self: Store, arena: Allocator, files: account_config.Files) !himalaya.config.Config {
+        var paths: [2][]const u8 = undefined;
+        var count: usize = 0;
+        for (files.paths()) |path| if (path) |value| {
+            paths[count] = value;
+            count += 1;
         };
-        // Himalaya exits 0 (ok) or 3 (item-level errors reported in JSON output).
-        if (exit_code != 0 and exit_code != 3) {
-            std.log.err("himalaya failed (exit {d}): stderr={s} stdout={s}", .{ exit_code, res.stderr, res.stdout });
-            return StoreError.HimalayaFailed;
-        }
-        const trimmed = mem.trim(u8, res.stdout, " \t\r\n");
-        const out = if (trimmed.len == 0)
-            try std.fmt.allocPrint(arena, "{{\"exit_code\":{d},\"ok\":{}}}", .{ exit_code, exit_code == 0 })
-        else
-            try arena.dupe(u8, trimmed);
-        return .{ .stdout = out, .exit_code = exit_code };
+        return himalaya.config.Config.load(arena, self.io, paths[0..count], self.home_dir, self.xdg_config_home);
     }
 
-    fn runHimalaya(self: Store, arena: Allocator, account: []const u8, sub_args: []const []const u8) ![]u8 {
-        const res = try self.runHimalayaRaw(arena, account, sub_args);
-        if (res.exit_code != 0) return StoreError.HimalayaFailed;
-        return res.stdout;
+    pub fn himalayaClient(self: Store, arena: Allocator, account: []const u8) !himalaya.Client {
+        const files = try self.configFiles(arena, "himalaya");
+        try self.validateStoreConfig(arena, files, account, "himalaya");
+        var client = try (try self.himalayaConfig(arena, files)).client(arena, self.io, account);
+        client.producer = "cairn";
+        return client;
     }
 
     const RawCollectionIdRow = struct {
@@ -853,11 +829,11 @@ pub const Store = struct {
     }
 
     fn queueFlagChange(self: Store, arena: Allocator, account: []const u8, collection: []const u8, id: u64, action: []const u8, flags: []const []const u8) !CmdResult {
-        var args: std.ArrayList([]const u8) = .empty;
-        try args.appendSlice(arena, &.{ "pimdir", "flag", action, "-m", collection });
-        for (flags) |flag| try args.appendSlice(arena, &.{ "-f", flag });
-        try args.append(arena, try std.fmt.allocPrint(arena, "{d}", .{id}));
-        return self.runHimalayaRaw(arena, account, args.items);
+        const seq = std.math.cast(i64, id) orelse return StoreError.InvalidArg;
+        const client = try self.himalayaClient(arena, account);
+        const op = std.meta.stringToEnum(himalaya.store.FlagOp, action) orelse return StoreError.InvalidArg;
+        const result = client.flag(arena, collection, &.{seq}, flags, op) catch |err| return mapHimalayaError(err);
+        return .{ .stdout = try std.json.Stringify.valueAlloc(arena, result, .{}), .exit_code = if (result.errors.len == 0) 0 else 3 };
     }
 
     pub fn updateFlags(
@@ -941,8 +917,11 @@ pub const Store = struct {
         try validateSafeArg(to_mailbox);
         const from_id = try self.resolveCollectionId(arena, account, from_mailbox);
         const to_id = try self.resolveCollectionId(arena, account, to_mailbox);
-        const id_str = try std.fmt.allocPrint(arena, "{d}", .{id});
-        return self.runHimalaya(arena, account, &.{ "-b", "pimdir", "message", "move", "-f", from_id, "-t", to_id, id_str });
+        const seq = std.math.cast(i64, id) orelse return StoreError.InvalidArg;
+        const client = try self.himalayaClient(arena, account);
+        const result = client.refile(arena, from_id, to_id, &.{seq}, false) catch |err| return mapHimalayaError(err);
+        if (result.errors.len != 0) return StoreError.HimalayaFailed;
+        return std.json.Stringify.valueAlloc(arena, result, .{});
     }
 
     pub fn deleteEmail(
@@ -958,8 +937,11 @@ pub const Store = struct {
         const account = try self.resolveAccount(arena, account_name);
         try validateSafeArg(mailbox);
         const col_id = try self.resolveCollectionId(arena, account, mailbox);
-        const id_str = try std.fmt.allocPrint(arena, "{d}", .{id});
-        return self.runHimalaya(arena, account, &.{ "-b", "pimdir", "message", "delete", "-m", col_id, id_str });
+        const seq = std.math.cast(i64, id) orelse return StoreError.InvalidArg;
+        const client = try self.himalayaClient(arena, account);
+        const result = client.delete(arena, col_id, &.{seq}) catch |err| return mapHimalayaError(err);
+        if (result.errors.len != 0) return StoreError.HimalayaFailed;
+        return std.json.Stringify.valueAlloc(arena, result, .{});
     }
 
     const QueueDetailRow = struct {
@@ -1131,8 +1113,9 @@ pub const Store = struct {
 
     pub fn listQueue(self: Store, arena: Allocator, account_name: ?[]const u8) ![]u8 {
         const account = try self.resolveAccount(arena, account_name);
-        const result = try self.runHimalayaRaw(arena, account, &.{ "pimdir", "queue", "list" });
-        const raw = result.stdout;
+        const client = try self.himalayaClient(arena, account);
+        const result = client.queueList(arena, null) catch |err| return mapHimalayaError(err);
+        const raw = try std.json.Stringify.valueAlloc(arena, result, .{});
 
         // Enrich rows with exact flag diffs / move targets / recipients and object availability from pimdir.db.
         const q_acc = try sqlQuote(arena, account);
@@ -1178,49 +1161,15 @@ pub const Store = struct {
         return std.json.Stringify.valueAlloc(arena, root, .{});
     }
 
-    const QueueObjectRow = struct {
-        id: u64,
-        collection: []const u8 = "",
-        action: []const u8 = "",
-        hash: ?[]const u8 = null,
-    };
-
     pub fn getQueueEmail(self: Store, arena: Allocator, account_name: ?[]const u8, row_str: []const u8) !?QueueEmailResponse {
         const account = try self.resolveAccount(arena, account_name);
-        const row_id = parseQueueRowId(row_str) catch return StoreError.InvalidArg;
-        const q_acc = try sqlQuote(arena, account);
-        const sql = try std.fmt.allocPrint(
-            arena,
-            \\SELECT q.id AS id,
-            \\       q.collection AS collection,
-            \\       q.action AS action,
-            \\       o.hash AS hash
-            \\FROM queue q
-            \\LEFT JOIN collections c ON c.id = q.collection
-            \\LEFT JOIN objects o ON o.id = q.object
-            \\WHERE q.id = {d} AND c.account = {s}
-            \\LIMIT 1;
-        ,
-            .{ row_id, q_acc },
-        );
-        const json = try self.queryJson(arena, sql);
-        const rows = try std.json.parseFromSliceLeaky([]QueueObjectRow, arena, json, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-        });
-        if (rows.len == 0) return null;
-        const row = rows[0];
-        const hash = row.hash orelse return StoreError.BodyNotHydrated;
-        const path = try self.objectPath(arena, hash);
-        const raw_bytes = Io.Dir.cwd().readFileAlloc(self.io, path, arena, .limited(max_object_bytes)) catch |err| switch (err) {
-            error.FileNotFound => return StoreError.BodyNotHydrated,
-            else => return err,
-        };
-        const parsed = try mime.parseEmail(arena, raw_bytes);
+        const client = try self.himalayaClient(arena, account);
+        const row = (client.queueMessage(arena, row_str) catch |err| return mapHimalayaError(err)) orelse return null;
+        const parsed = try mime.parseEmail(arena, row.body);
         return QueueEmailResponse{
             .account = account,
-            .row = row.id,
-            .kind = row.action,
+            .row = @intCast(row.row),
+            .kind = row.kind,
             .collection = shortCollectionName(row.collection),
             .subject = parsed.subject,
             .from = parsed.from,
@@ -1257,57 +1206,15 @@ pub const Store = struct {
         return self.resolveCollectionId(arena, account, "Drafts");
     }
 
-    fn runHimalayaWithStdin(
-        self: Store,
-        arena: Allocator,
-        argv: []const []const u8,
-        input: []const u8,
-        op_name: []const u8,
-    ) ![]u8 {
-        return self.runProcessWithStdin(
-            arena,
-            argv,
-            input,
-            op_name,
-            .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
-            true,
-        );
-    }
-
-    fn runProcessWithStdin(
-        self: Store,
-        arena: Allocator,
-        argv: []const []const u8,
-        input: []const u8,
-        op_name: []const u8,
-        timeout: Io.Timeout,
-        log_errors: bool,
-    ) ![]u8 {
-        const result = try process_stdin.run(arena, self.io, argv, input, timeout);
-        const exit_code: u8 = switch (result.term) {
-            .exited => |c| c,
-            else => 255,
-        };
-        if (exit_code != 0) {
-            if (log_errors) {
-                std.log.err("himalaya {s} failed (exit {d}): stderr={s} stdout={s}", .{ op_name, exit_code, result.stderr, result.stdout });
-            }
-            return StoreError.HimalayaFailed;
-        }
-        const trimmed = mem.trim(u8, result.stdout, " \t\r\n");
-        if (trimmed.len == 0) {
-            return std.fmt.allocPrint(arena, "{{\"ok\":true,\"exit_code\":0}}", .{});
-        }
-        return arena.dupe(u8, trimmed);
-    }
-
     pub fn cancelQueue(self: Store, arena: Allocator, account_name: ?[]const u8, row: []const u8) ![]u8 {
         if (self.write_mutex) |m| m.lockUncancelable(self.io);
         defer if (self.write_mutex) |m| m.unlock(self.io);
 
         const account = try self.resolveAccount(arena, account_name);
         try validateSafeArg(row);
-        return self.runHimalaya(arena, account, &.{ "pimdir", "queue", "cancel", "-y", row });
+        const client = try self.himalayaClient(arena, account);
+        const result = client.cancel(arena, row) catch |err| return mapHimalayaError(err);
+        return std.json.Stringify.valueAlloc(arena, result, .{});
     }
 
     pub fn extractBareEmail(raw: []const u8) []const u8 {
@@ -1332,7 +1239,7 @@ pub const Store = struct {
         return StoreError.SendConfigMissing;
     }
 
-    /// Stages an outbound email into Neverest's queue via `himalaya pimdir message send` (stdin).
+    /// Stages an outbound email through the native Himalaya library.
     /// The message is sent over SMTP on the next `neverest sync`.
     pub fn sendEmail(
         self: Store,
@@ -1346,17 +1253,13 @@ pub const Store = struct {
 
         const account = try self.resolveAccount(arena, account_name);
         const from = try self.readFromHeader(arena, home, account);
-        const config = try self.configFiles(arena, "himalaya");
-        try self.validateStoreConfig(arena, config, account, "himalaya");
+        const client = try self.himalayaClient(arena, account);
         const raw_msg = try buildRfc5322(arena, from, req);
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(arena, &.{ self.himalaya_bin, "--json", "-a", account });
-        try config.appendArgs(arena, &argv);
-        try argv.appendSlice(arena, &.{ "pimdir", "message", "send" });
-        return self.runHimalayaWithStdin(arena, argv.items, raw_msg, "send");
+        const result = client.send(arena, raw_msg) catch |err| return mapHimalayaError(err);
+        return std.json.Stringify.valueAlloc(arena, result, .{});
     }
 
-    /// Stages a draft email into the account's Drafts mailbox via `himalaya pimdir message add -f draft`.
+    /// Stages a draft email in the account's Drafts mailbox.
     pub fn saveDraft(
         self: Store,
         arena: Allocator,
@@ -1370,16 +1273,21 @@ pub const Store = struct {
         const account = try self.resolveAccount(arena, account_name);
         const drafts_col = try self.resolveDraftsCollectionId(arena, account);
         const from = try self.readFromHeader(arena, home, account);
-        const config = try self.configFiles(arena, "himalaya");
-        try self.validateStoreConfig(arena, config, account, "himalaya");
+        const client = try self.himalayaClient(arena, account);
         const raw_msg = try buildRfc5322Draft(arena, from, req);
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(arena, &.{ self.himalaya_bin, "--json", "-a", account });
-        try config.appendArgs(arena, &argv);
-        try argv.appendSlice(arena, &.{ "pimdir", "message", "add", "-m", drafts_col, "-f", "draft" });
-        return self.runHimalayaWithStdin(arena, argv.items, raw_msg, "save-draft");
+        const result = client.add(arena, drafts_col, &.{"draft"}, raw_msg) catch |err| return mapHimalayaError(err);
+        return std.json.Stringify.valueAlloc(arena, result, .{});
     }
 };
+
+fn mapHimalayaError(err: anyerror) anyerror {
+    return switch (err) {
+        error.StoreBusy => StoreError.SyncInProgress,
+        error.InvalidConfig, error.StoreVersion, error.ExposedStore => StoreError.StoreConfigMismatch,
+        error.InvalidId, error.InvalidQueueHandle, error.InvalidFlag, error.InvalidAddress, error.MissingRecipient, error.MissingSender => StoreError.InvalidArg,
+        else => err,
+    };
+}
 
 /// Parses a queue row ID from either a numeric string ("87") or a himalaya handle ("uuid.1.87").
 pub fn parseQueueRowId(row_str: []const u8) !u64 {
@@ -1606,70 +1514,6 @@ test "readFromHeader guards empty paths and honors xdg_config_home precedence" {
     try std.testing.expectEqualStrings("\"XDG, User\" <xdg@example.com>", try xdg_store.readFromHeader(arena, home_dir, "me@example.com"));
     // When XDG config exists, missing account there does not silently fall back to $HOME.
     try std.testing.expectError(StoreError.SendConfigMissing, xdg_store.readFromHeader(arena, home_dir, "gmail"));
-}
-
-test "runProcessWithStdin drains stdout and stderr concurrently with limits and timeout" {
-    if (comptime @import("builtin").os.tag == .windows) return;
-
-    const io = std.testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const store: Store = .{
-        .io = io,
-        .store_root = "/nonexistent",
-    };
-
-    // Write >128 KiB to stderr before reading stdin and writing stdout; sequential reads would deadlock.
-    const out = try store.runProcessWithStdin(
-        arena,
-        &.{ "/bin/sh", "-c", "head -c 131072 /dev/zero | tr '\\0' 'e' >&2; cat" },
-        "hello-stdin",
-        "test-concurrent",
-        .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
-        true,
-    );
-    try std.testing.expectEqualStrings("hello-stdin", out);
-
-    // Non-zero exit maps to HimalayaFailed.
-    try std.testing.expectError(
-        StoreError.HimalayaFailed,
-        store.runProcessWithStdin(
-            arena,
-            &.{ "/bin/sh", "-c", "echo boom >&2; exit 2" },
-            "",
-            "test-fail",
-            .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
-            false,
-        ),
-    );
-
-    // Exceeding 1 MiB limit returns StreamTooLong.
-    try std.testing.expectError(
-        error.StreamTooLong,
-        store.runProcessWithStdin(
-            arena,
-            &.{ "/bin/sh", "-c", "head -c 1050000 /dev/zero | tr '\\0' 'a'" },
-            "",
-            "test-limit",
-            .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
-            true,
-        ),
-    );
-
-    // Timeout triggers cleanly and kills the child without waiting for full sleep duration.
-    try std.testing.expectError(
-        error.Timeout,
-        store.runProcessWithStdin(
-            arena,
-            &.{ "/bin/sh", "-c", "sleep 5" },
-            "",
-            "test-timeout",
-            .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } },
-            true,
-        ),
-    );
 }
 
 test "getEmail enforces not_dup_shadow_sql and maps missing object to BodyNotHydrated; listEmails inboxes uses collection name" {
