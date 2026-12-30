@@ -21,8 +21,20 @@ calendar flags remain local tags.
 IMAP full sync submits mail over SMTP when configured, then
 enumerates mailboxes, imports and reconciles placements, copies or appends
 to the remote mailbox, updates flags, and expunges individual UIDs where
-the server offers UIDPLUS. A lost creation response leaves an outstanding
-delivery record that can be confirmed by a later listing. SMTP uses
+the server offers UIDPLUS. Already hydrated messages refresh flags in UID
+batches. Servers supporting CONDSTORE use the stored HIGHESTMODSEQ and
+CHANGEDSINCE to receive only changes, with a complete UID listing to
+reconcile remote deletions. A successful mailbox pass publishes the new
+checkpoint, and unchanged flags require no local item update. A server
+without CONDSTORE, or one refusing its incremental command, uses batched
+flags instead. Empty mailboxes confirmed by EXAMINE need no SEARCH.
+Extended UID search responses are supported, and a missing result on a
+nonempty mailbox falls back to a UID-only listing verified against EXISTS.
+An incomplete result cannot authorize local removals. A legacy synthetic
+duplicate binding retires locally only after the listing confirms one real
+peer with the same verified body and flags, without pending producer
+actions or conflicts on the shadow. A lost creation response leaves an
+outstanding delivery record that can be confirmed by a later listing. SMTP uses
 the shared `smtp.server`, `smtp.starttls` and `smtp.sasl.*` account
 settings, including platform credential commands and XOAUTH2. A sent
 copy is queued only after submission succeeds, with Gmail's automatic

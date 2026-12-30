@@ -215,6 +215,7 @@ const Capabilities = struct {
     starttls: bool = false,
     login_disabled: bool = false,
     uidplus: bool = false,
+    condstore: bool = false,
 
     fn update(self: *Capabilities, line: []const u8) void {
         if (!startsIgnoreCase(line, "* CAPABILITY ")) return;
@@ -227,6 +228,7 @@ const Capabilities = struct {
             if (std.ascii.eqlIgnoreCase(word, "STARTTLS")) self.starttls = true;
             if (std.ascii.eqlIgnoreCase(word, "LOGINDISABLED")) self.login_disabled = true;
             if (std.ascii.eqlIgnoreCase(word, "UIDPLUS") or std.ascii.eqlIgnoreCase(word, "IMAP4rev2")) self.uidplus = true;
+            if (std.ascii.eqlIgnoreCase(word, "CONDSTORE") or std.ascii.eqlIgnoreCase(word, "QRESYNC")) self.condstore = true;
         }
     }
 };
@@ -342,6 +344,14 @@ pub const Session = struct {
 
     pub fn supportsUidPlus(self: *const Session) bool {
         return self.caps.uidplus;
+    }
+
+    pub fn supportsCondstore(self: *const Session) bool {
+        return self.caps.condstore;
+    }
+
+    pub fn observedMessageCount(self: *const Session) ?u64 {
+        return self.observed.exists;
     }
 
     pub const Reply = union(enum) { data: []const u8, complete: []const u8 };

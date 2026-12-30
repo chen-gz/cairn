@@ -146,16 +146,32 @@ pub fn pullOwned(gpa: Allocator, arena: Allocator, owner: local.Owner, config: h
 }
 
 fn pullMailbox(gpa: Allocator, arena: Allocator, io: Io, owner: local.Owner, session: *Session, collection: local.Collection) !Report {
-    const validity = try selectMailbox(arena, session, collection.remote_id, true);
+    const selected = if (session.supportsCondstore()) selectMailboxState(arena, session, collection.remote_id, true, true) catch |err| switch (err) {
+        error.ImapCommandRejected => try selectMailboxState(arena, session, collection.remote_id, true, false),
+        else => return err,
+    } else try selectMailboxState(arena, session, collection.remote_id, true, false);
+    const validity = selected.validity;
     owner.recordImapEpoch(arena, collection.remote_id, validity) catch |err| switch (err) {
-        error.UidValidityChanged, error.MissingUidValidity, error.SyncRoundOpen, error.ImapScopeRebuild => return pullEpoch(gpa, arena, io, owner, session, collection, validity),
+        error.UidValidityChanged, error.MissingUidValidity, error.SyncRoundOpen, error.ImapScopeRebuild => return pullEpoch(gpa, arena, io, owner, session, collection, selected),
         else => return err,
     };
-    const uids = try search(arena, session);
+    const uids: []const u32 = if (selected.exists == 0) &.{} else search(arena, session, selected.exists != null) catch |err| {
+        if (err != error.Canceled) std.log.warn("IMAP listing '{s}/{s}': {s}", .{ owner.store.account, collection.remote_id, @errorName(err) });
+        return err;
+    };
     const handles = try arena.alloc([]const u8, uids.len);
     const scope = owner.store.scope;
-    const candidates = if (scope.since != null) try scopedCandidates(arena, session, scope) else null;
-    const states: std.StringHashMapUnmanaged(local.MailState) = if (scope.since != null) try owner.mailStates(arena, collection) else .empty;
+    const candidates = if (scope.since != null and uids.len != 0) try scopedCandidates(arena, session, scope) else null;
+    const states = try owner.mailStates(arena, collection);
+    var known: std.ArrayList(KnownUid) = .empty;
+    var needs_flags: std.ArrayList(KnownUid) = .empty;
+
+    // The high-water mark is measured when EXAMINE selects the mailbox.
+    // Persist it only after all bodies, flags and removals have committed.
+    var modseq = selected.modseq orelse 0;
+    const previous = try owner.sourceCheckpoint(arena, collection);
+    const previous_modseq = if (previous) |cursor| mem.readInt(u64, cursor[4..12], .little) else 0;
+    if (modseq < previous_modseq) modseq = 0;
 
     var report: Report = .{};
     for (uids, handles) |uid, *seen| {
@@ -165,8 +181,8 @@ fn pullMailbox(gpa: Allocator, arena: Allocator, io: Io, owner: local.Owner, ses
         const a = scratch.allocator();
         const handle = try std.fmt.allocPrint(arena, "{d}", .{uid});
         seen.* = handle;
-        const known = if (scope.since == null) try owner.hasBody(a, collection, handle) else blk: {
-            const state = states.get(handle) orelse local.MailState{};
+        const state = states.get(handle) orelse local.MailState{};
+        if (scope.since != null) {
             if (state.found) {
                 if (!scope.contains(state.date)) continue;
             } else if (candidates) |listed| {
@@ -179,9 +195,13 @@ fn pullMailbox(gpa: Allocator, arena: Allocator, io: Io, owner: local.Owner, ses
                 };
                 if (!try scope.containsBody(a, header.body.?)) continue;
             }
-            break :blk state.hydrated;
-        };
-        const fetched = try fetch(a, session, uid, !known) orelse {
+        }
+        if (state.hydrated) {
+            const entry: KnownUid = .{ .uid = uid, .handle = handle, .base = state.base_flags };
+            try (if (state.base_flags == null) &needs_flags else &known).append(arena, entry);
+            continue;
+        }
+        const fetched = try fetch(a, session, uid, true) orelse {
             report.vanished += 1;
             continue;
         };
@@ -189,14 +209,96 @@ fn pullMailbox(gpa: Allocator, arena: Allocator, io: Io, owner: local.Owner, ses
         const added = try owner.importMail(a, collection, .{ .handle = handle, .flags = fetched.flags, .body = fetched.body });
         if (added) report.received += 1 else report.updated += 1;
     }
-    report.removed = try owner.completeSnapshot(arena, collection, handles);
+    if (previous_modseq != 0 and modseq >= previous_modseq) {
+        if (modseq > previous_modseq and known.items.len != 0) {
+            var scratch = std.heap.ArenaAllocator.init(gpa);
+            defer scratch.deinit();
+            const a = scratch.allocator();
+            // CONDSTORE returns only UIDs changed since the compatible
+            // completed checkpoint, including updates from other devices.
+            const observed: ?FlagSet = fetchFlagSet(a, session, "1:*", previous_modseq) catch |err| switch (err) {
+                error.ImapCommandRejected => null,
+                else => return err,
+            };
+            if (observed) |flags| {
+                try applyKnownFlags(gpa, owner, collection, known.items, flags, true, &report);
+            } else modseq = 0;
+        }
+        if (modseq == 0) try pullFlagBatches(gpa, owner, session, collection, known.items, &report);
+    } else try pullFlagBatches(gpa, owner, session, collection, known.items, &report);
+    try pullFlagBatches(gpa, owner, session, collection, needs_flags.items, &report);
+    const checkpoint = local.imapCheckpoint(validity, modseq);
+    report.removed = try owner.completeDelta(arena, collection, handles, true, &checkpoint);
     return report;
 }
 
-fn pullEpoch(gpa: Allocator, arena: Allocator, io: Io, owner: local.Owner, session: *Session, collection: local.Collection, validity: u32) !Report {
+const KnownUid = struct { uid: u32, handle: []const u8, base: ?local.Flags };
+const FlagSet = std.AutoHashMapUnmanaged(u32, []const []const u8);
+const flag_batch_size = 256;
+
+fn fetchFlagSet(arena: Allocator, session: *Session, set: []const u8, since: ?u64) !FlagSet {
+    var tag: [24]u8 = undefined;
+    const modifier = if (since) |value| try std.fmt.allocPrint(arena, " (CHANGEDSINCE {d})", .{value}) else "";
+    const command = try std.fmt.allocPrint(arena, "UID FETCH {s} (UID FLAGS){s}", .{ set, modifier });
+    const id = try session.beginCommand(&tag, command);
+    var flags: FlagSet = .empty;
+    while (try session.readResponse(id)) |line| {
+        if (!std.ascii.startsWithIgnoreCase(line, "* ") or std.ascii.findIgnoreCase(line, " FETCH (") == null) continue;
+        if (try literalLength(line) != null or line[line.len - 1] != ')') return error.UnexpectedFetchResponse;
+        var fetched: Fetched = .{};
+        try parseFetchAttributes(arena, &fetched, line);
+        const uid = fetched.uid orelse continue; // Unsolicited sequence-number-only flag update.
+        if (uid == 0) return error.InvalidUid;
+        try flags.put(arena, uid, fetched.flags orelse return error.MissingFlags);
+    }
+    return flags;
+}
+
+fn applyKnownFlags(gpa: Allocator, owner: local.Owner, collection: local.Collection, known: []const KnownUid, observed: FlagSet, incremental: bool, report: *Report) !void {
+    var remaining = known;
+    while (remaining.len != 0) {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var changes: std.ArrayList(local.FlagObservation) = .empty;
+        const count = @min(flag_batch_size, remaining.len);
+        for (remaining[0..count]) |entry| {
+            try Io.checkCancel(owner.store.io);
+            const flags = observed.get(entry.uid) orelse {
+                if (!incremental) report.vanished += 1;
+                continue;
+            };
+            const incoming = try local.Flags.encode(a, flags);
+            if (entry.base == null or !entry.base.?.eql(incoming)) try changes.append(a, .{ .handle = entry.handle, .flags = incoming });
+            report.updated += 1;
+        }
+        try owner.importFlags(a, collection, changes.items);
+        remaining = remaining[count..];
+    }
+}
+
+/// Without CONDSTORE, a UID set amortizes the server round trip across
+/// hundreds of known messages instead of issuing one command per message.
+fn pullFlagBatches(gpa: Allocator, owner: local.Owner, session: *Session, collection: local.Collection, known: []const KnownUid, report: *Report) !void {
+    var remaining = known;
+    while (remaining.len != 0) {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const count = @min(flag_batch_size, remaining.len);
+        const batch = remaining[0..count];
+        const handles = try a.alloc([]const u8, count);
+        for (batch, handles) |entry, *handle| handle.* = entry.handle;
+        const observed = try fetchFlagSet(a, session, try mem.join(a, ",", handles), null);
+        try applyKnownFlags(gpa, owner, collection, batch, observed, false, report);
+        remaining = remaining[count..];
+    }
+}
+
+fn pullEpoch(gpa: Allocator, arena: Allocator, io: Io, owner: local.Owner, session: *Session, collection: local.Collection, selected: SelectedMailbox) !Report {
     const lock = try owner.store.lock(arena, "objects.lock", .shared, false);
     defer lock.close(io);
-    const uids = try search(arena, session);
+    const uids: []const u32 = if (selected.exists == 0) &.{} else try search(arena, session, selected.exists != null);
     const messages = try arena.alloc(local.EpochMessage, uids.len);
     for (uids, messages) |uid, *message| {
         try Io.checkCancel(io);
@@ -207,8 +309,8 @@ fn pullEpoch(gpa: Allocator, arena: Allocator, io: Io, owner: local.Owner, sessi
     }
     // Recheck after the scan. An epoch change during recovery cannot commit
     // a partial mapping from different handle spaces.
-    if (try selectMailbox(arena, session, collection.remote_id, true) != validity) return error.UidValidityChanged;
-    const rebuilt = try owner.recoverImapEpoch(gpa, arena, collection, validity, messages);
+    if (try selectMailbox(arena, session, collection.remote_id, true) != selected.validity) return error.UidValidityChanged;
+    const rebuilt = try owner.recoverImapEpoch(gpa, arena, collection, selected.validity, messages);
     return .{ .received = rebuilt.received, .updated = rebuilt.updated, .removed = rebuilt.removed };
 }
 
@@ -295,11 +397,20 @@ fn mailboxToken(arena: Allocator, input: []const u8) !Token {
     return error.InvalidMailboxList;
 }
 
+const SelectedMailbox = struct { validity: u32, modseq: ?u64, exists: ?u32 };
+
 fn selectMailbox(arena: Allocator, session: *Session, mailbox: []const u8, readonly: bool) !u32 {
+    return (try selectMailboxState(arena, session, mailbox, readonly, false)).validity;
+}
+
+fn selectMailboxState(arena: Allocator, session: *Session, mailbox: []const u8, readonly: bool, condstore: bool) !SelectedMailbox {
     var tag: [24]u8 = undefined;
-    const command = try std.fmt.allocPrint(arena, "{s} {s}", .{ if (readonly) "EXAMINE" else "SELECT", try carillon.imap.quote(arena, mailbox) });
+    const command = try std.fmt.allocPrint(arena, "{s} {s}{s}", .{ if (readonly) "EXAMINE" else "SELECT", try carillon.imap.quote(arena, mailbox), if (condstore) " (CONDSTORE)" else "" });
     const id = try session.beginCommand(&tag, command);
     var validity: ?u32 = null;
+    var modseq: ?u64 = null;
+    var exists: ?u32 = null;
+    var no_modseq = false;
     while (true) {
         const reply = try session.readReply(id);
         const line = switch (reply) {
@@ -311,16 +422,35 @@ fn selectMailbox(arena: Allocator, session: *Session, mailbox: []const u8, reado
             const end = mem.findScalar(u8, rest, ']') orelse return error.InvalidUidValidity;
             validity = try std.fmt.parseInt(u32, rest[0..end], 10);
         }
+        if (std.ascii.startsWithIgnoreCase(line, "* ")) {
+            var words = mem.tokenizeAny(u8, line[2..], " \t");
+            if (words.next()) |count| if (words.next()) |kind| {
+                if (std.ascii.eqlIgnoreCase(kind, "EXISTS")) exists = std.fmt.parseInt(u32, count, 10) catch return error.InvalidImapExists;
+            };
+        }
+        if (condstore) {
+            if (std.ascii.findIgnoreCase(line, "[NOMODSEQ]") != null) no_modseq = true;
+            if (std.ascii.findIgnoreCase(line, "[HIGHESTMODSEQ ")) |start| {
+                const rest = line[start + "[HIGHESTMODSEQ ".len ..];
+                const end = mem.findScalar(u8, rest, ']') orelse return error.InvalidImapModseq;
+                const value = std.fmt.parseInt(u64, rest[0..end], 10) catch return error.InvalidImapModseq;
+                if (value == 0) return error.InvalidImapModseq;
+                modseq = value;
+            }
+        }
         if (!readonly and std.ascii.findIgnoreCase(line, "[READ-ONLY]") != null) return error.ImapMailboxReadOnly;
         if (reply == .complete) break;
     }
     const result = validity orelse return error.MissingUidValidity;
     if (result == 0) return error.InvalidUidValidity;
-    return result;
+    return .{ .validity = result, .modseq = if (no_modseq) null else modseq, .exists = exists };
 }
 
-fn search(arena: Allocator, session: *Session) ![]u32 {
-    return searchCriteria(arena, session, "ALL");
+fn search(arena: Allocator, session: *Session, count_known: bool) ![]u32 {
+    return searchCriteria(arena, session, "ALL") catch |err| switch (err) {
+        error.MissingSearchResponse, error.InvalidSearchResponse => if (count_known) try enumerateUids(arena, session) else return err,
+        else => return err,
+    };
 }
 
 fn searchCriteria(arena: Allocator, session: *Session, criteria: []const u8) ![]u32 {
@@ -329,21 +459,37 @@ fn searchCriteria(arena: Allocator, session: *Session, criteria: []const u8) ![]
     var uids: std.ArrayList(u32) = .empty;
     var received = false;
     while (try session.readResponse(id)) |line| {
-        if (std.ascii.eqlIgnoreCase(line, "* SEARCH")) {
-            received = true;
-            continue;
-        }
-        if (!std.ascii.startsWithIgnoreCase(line, "* SEARCH ")) continue;
-        received = true;
-        var words = mem.tokenizeScalar(u8, line["* SEARCH ".len..], ' ');
-        while (words.next()) |word| {
-            const uid = try std.fmt.parseInt(u32, word, 10);
-            if (uid == 0) return error.InvalidUid;
-            try uids.append(arena, uid);
-        }
+        if (try parseSearchResponse(arena, &uids, line, id, session.observedMessageCount())) received = true;
     }
     if (!received) return error.MissingSearchResponse;
-    const result = try uids.toOwnedSlice(arena);
+    return finishSearch(try uids.toOwnedSlice(arena));
+}
+
+/// A successful command with no SEARCH result is not proof that a nonempty
+/// folder is empty. Ask for all wire UIDs and require the observed count to
+/// agree before the result can authorize remote-absence reconciliation.
+fn enumerateUids(arena: Allocator, session: *Session) ![]u32 {
+    var tag: [24]u8 = undefined;
+    const id = try session.beginCommand(&tag, "UID FETCH 1:* (UID)");
+    var found: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    while (try session.readResponse(id)) |line| {
+        if (!std.ascii.startsWithIgnoreCase(line, "* ") or std.ascii.findIgnoreCase(line, " FETCH (") == null) continue;
+        if (try literalLength(line) != null or line[line.len - 1] != ')') return error.UnexpectedFetchResponse;
+        var fetched: Fetched = .{};
+        try parseFetchAttributes(arena, &fetched, line);
+        if (fetched.uid) |uid| {
+            if (uid == 0) return error.InvalidUid;
+            try found.put(arena, uid, {});
+        }
+    }
+    if (session.observedMessageCount() != @as(?u64, found.count())) return error.MissingSearchResponse;
+    const uids = try arena.alloc(u32, found.count());
+    var keys = found.keyIterator();
+    for (uids) |*uid| uid.* = keys.next().?.*;
+    return finishSearch(uids);
+}
+
+fn finishSearch(result: []u32) ![]u32 {
     mem.sortUnstable(u32, result, {}, struct {
         fn descending(_: void, a: u32, b: u32) bool {
             return a > b;
@@ -357,16 +503,94 @@ fn searchCriteria(arena: Allocator, session: *Session, criteria: []const u8) ![]
     return result;
 }
 
+fn parseSearchResponse(arena: Allocator, uids: *std.ArrayList(u32), raw: []const u8, tag: []const u8, mailbox_count: ?u64) !bool {
+    var words = mem.tokenizeAny(u8, raw, " \t");
+    if (!mem.eql(u8, words.next() orelse return false, "*")) return false;
+    const kind = words.next() orelse return false;
+    if (std.ascii.eqlIgnoreCase(kind, "SEARCH")) {
+        while (words.next()) |word| {
+            if (std.ascii.eqlIgnoreCase(word, "(MODSEQ")) {
+                const value = words.next() orelse return error.InvalidSearchResponse;
+                if (!mem.endsWith(u8, value, ")") or words.next() != null) return error.InvalidSearchResponse;
+                _ = std.fmt.parseInt(u64, value[0 .. value.len - 1], 10) catch return error.InvalidSearchResponse;
+                break;
+            }
+            const uid = std.fmt.parseInt(u32, word, 10) catch return error.InvalidSearchResponse;
+            if (uid == 0) return error.InvalidUid;
+            try uids.append(arena, uid);
+        }
+        return true;
+    }
+    if (!std.ascii.eqlIgnoreCase(kind, "ESEARCH")) return false;
+    var indicator = words.next() orelse return error.InvalidSearchResponse;
+    if (std.ascii.eqlIgnoreCase(indicator, "(TAG")) {
+        const correlated = words.next() orelse return error.InvalidSearchResponse;
+        if (correlated.len < 3 or correlated[0] != '"' or !mem.endsWith(u8, correlated, "\")")) return error.InvalidSearchResponse;
+        if (!mem.eql(u8, correlated[1 .. correlated.len - 2], tag)) return false;
+        indicator = words.next() orelse return error.InvalidSearchResponse;
+    }
+    if (!std.ascii.eqlIgnoreCase(indicator, "UID")) return error.InvalidSearchResponse;
+    var count: ?u64 = null;
+    var all: ?[]const u8 = null;
+    var nonempty = false;
+    while (words.next()) |item| {
+        const value = words.next() orelse return error.InvalidSearchResponse;
+        if (std.ascii.eqlIgnoreCase(item, "ALL")) {
+            if (all != null) return error.InvalidSearchResponse;
+            all = value;
+        } else if (std.ascii.eqlIgnoreCase(item, "COUNT")) {
+            if (count != null) return error.InvalidSearchResponse;
+            count = std.fmt.parseInt(u64, value, 10) catch return error.InvalidSearchResponse;
+        } else if (std.ascii.eqlIgnoreCase(item, "MIN") or std.ascii.eqlIgnoreCase(item, "MAX")) {
+            nonempty = true;
+            if ((std.fmt.parseInt(u32, value, 10) catch return error.InvalidSearchResponse) == 0) return error.InvalidSearchResponse;
+        } else if (std.ascii.eqlIgnoreCase(item, "MODSEQ")) {
+            _ = std.fmt.parseInt(u64, value, 10) catch return error.InvalidSearchResponse;
+        } else return error.InvalidSearchResponse;
+    }
+    if (all) |set| {
+        const before = uids.items.len;
+        // A compressed UID set cannot contain more entries than the selected
+        // mailbox (or its own declared COUNT).
+        const limit = @min(count orelse std.math.maxInt(u64), mailbox_count orelse std.math.maxInt(u64));
+        if (limit == std.math.maxInt(u64)) return error.InvalidSearchResponse;
+        try appendSearchUidSet(arena, uids, set, limit);
+        if (count) |expected| if (uids.items.len - before != expected) return error.InvalidSearchResponse;
+    } else if (nonempty or (count orelse 0) != 0) return error.MissingSearchResponse;
+    return true;
+}
+
+fn appendSearchUidSet(arena: Allocator, uids: *std.ArrayList(u32), set: []const u8, limit: u64) !void {
+    var parts = mem.splitScalar(u8, set, ',');
+    var total: u64 = 0;
+    while (parts.next()) |part| {
+        const colon = mem.findScalar(u8, part, ':');
+        const first = std.fmt.parseInt(u32, if (colon) |i| part[0..i] else part, 10) catch return error.InvalidSearchResponse;
+        const last = if (colon) |i| std.fmt.parseInt(u32, part[i + 1 ..], 10) catch return error.InvalidSearchResponse else first;
+        if (first == 0 or last == 0) return error.InvalidUid;
+        const size = @as(u64, @max(first, last)) - @min(first, last) + 1;
+        total = std.math.add(u64, total, size) catch return error.InvalidSearchResponse;
+        if (total > limit) return error.InvalidSearchResponse;
+        try uids.ensureUnusedCapacity(arena, @intCast(size));
+        var uid = @min(first, last);
+        while (true) {
+            uids.appendAssumeCapacity(uid);
+            if (uid == @max(first, last)) break;
+            uid += 1;
+        }
+    }
+}
+
 /// Enumerate all UIDs independently for absence reconciliation. These search
 /// results narrow only hydration. A server rejecting either date search is
 /// handled by inspecting Date headers of the full enumeration instead.
 fn scopedCandidates(arena: Allocator, session: *Session, scope: local.mail_scope.Scope) !?std.AutoHashMapUnmanaged(u32, void) {
     const dated = searchCriteria(arena, session, try std.fmt.allocPrint(arena, "SENTSINCE {s}", .{try scope.imapDay(arena)})) catch |err| switch (err) {
-        error.ImapCommandRejected => return null,
+        error.ImapCommandRejected, error.MissingSearchResponse, error.InvalidSearchResponse => return null,
         else => return err,
     };
     const undated = searchCriteria(arena, session, "NOT HEADER Date \"\"") catch |err| switch (err) {
-        error.ImapCommandRejected => return null,
+        error.ImapCommandRejected, error.MissingSearchResponse, error.InvalidSearchResponse => return null,
         else => return err,
     };
     var result: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -468,6 +692,22 @@ test "IMAP FETCH parses flags and UID around a body literal" {
     try std.testing.expectEqual(@as(?u32, 99), fetched.uid);
     try std.testing.expectEqualStrings("\\Seen", fetched.flags.?[0]);
     try std.testing.expectEqualStrings("keyword", fetched.flags.?[1]);
+}
+
+test "IMAP SEARCH accepts empty and extended UID result formats without guessing incomplete listings" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var uids: std.ArrayList(u32) = .empty;
+    try std.testing.expect(try parseSearchResponse(arena, &uids, "* SEARCH  \t", "C2", 0));
+    try std.testing.expect(try parseSearchResponse(arena, &uids, "* ESEARCH (TAG \"C2\") UID COUNT 0", "C2", 12));
+    try std.testing.expect(!try parseSearchResponse(arena, &uids, "* ESEARCH (TAG \"C1\") UID ALL 3:8", "C2", 12));
+    try std.testing.expect(try parseSearchResponse(arena, &uids, "* ESEARCH (TAG \"C2\") UID COUNT 4 ALL 8:6,10 MODSEQ 23", "C2", 12));
+    try std.testing.expectEqualSlices(u32, &.{ 10, 8, 7, 6 }, try finishSearch(uids.items));
+    var invalid: std.ArrayList(u32) = .empty;
+    try std.testing.expectError(error.InvalidSearchResponse, parseSearchResponse(arena, &invalid, "* ESEARCH UID COUNT 2 ALL 1:5", "C2", 12));
+    try std.testing.expectError(error.MissingSearchResponse, parseSearchResponse(arena, &invalid, "* ESEARCH UID COUNT 2", "C2", 12));
+    try std.testing.expectError(error.InvalidSearchResponse, parseSearchResponse(arena, &invalid, "* ESEARCH ALL 1:2", "C2", 12));
 }
 
 fn pushAll(gpa: Allocator, io: Io, owner: local.Owner, session: *Session, collections: []const local.Collection) !PushReport {

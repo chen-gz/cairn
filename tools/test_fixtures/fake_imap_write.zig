@@ -10,6 +10,7 @@ pub const Mailbox = enum { inbox, archive, trash, drafts, sent };
 const Message = struct {
     uid: u32 = 0,
     flags: u8 = 0,
+    modseq: u64 = 0,
     len: usize = 0,
     bytes: [4096]u8 = undefined,
 };
@@ -17,6 +18,7 @@ const Message = struct {
 const Box = struct {
     validity: u32 = 1,
     next_uid: u32 = 1,
+    modseq: u64 = 1,
     messages: [16]Message = @splat(.{}),
 
     fn add(self: *Box, body: []const u8, flags: u8) !u32 {
@@ -25,7 +27,8 @@ const Box = struct {
             if (message.uid != 0) continue;
             const uid = self.next_uid;
             self.next_uid += 1;
-            message.* = .{ .uid = uid, .flags = flags, .len = body.len };
+            self.modseq += 1;
+            message.* = .{ .uid = uid, .flags = flags, .modseq = self.modseq, .len = body.len };
             @memcpy(message.bytes[0..body.len], body);
             return uid;
         }
@@ -58,6 +61,17 @@ pub const Server = struct {
     expunges: std.atomic.Value(u32) = .init(0),
     body_reads: std.atomic.Value(u32) = .init(0),
     header_reads: std.atomic.Value(u32) = .init(0),
+    flag_fetches: std.atomic.Value(u32) = .init(0),
+    flag_messages: std.atomic.Value(u32) = .init(0),
+    changed_fetches: std.atomic.Value(u32) = .init(0),
+    empty_searches: std.atomic.Value(u32) = .init(0),
+    uid_list_fetches: std.atomic.Value(u32) = .init(0),
+    condstore: std.atomic.Value(bool) = .init(false),
+    reject_changed_since: std.atomic.Value(bool) = .init(false),
+    omit_empty_search: std.atomic.Value(bool) = .init(false),
+    omit_all_search: std.atomic.Value(bool) = .init(false),
+    omit_uid_list: std.atomic.Value(bool) = .init(false),
+    esearch: std.atomic.Value(bool) = .init(false),
     scoped_searches: std.atomic.Value(u32) = .init(0),
     reject_date_search: std.atomic.Value(bool) = .init(false),
     /// Simulate a connection lost after accepting the next APPEND.
@@ -99,8 +113,21 @@ pub const Server = struct {
     pub fn removeExternal(self: *Server, mailbox: Mailbox, uid: u32) !void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        const message = self.box(mailbox).find(uid) orelse return error.UnknownFixtureUid;
+        const folder = self.box(mailbox);
+        const message = folder.find(uid) orelse return error.UnknownFixtureUid;
         message.uid = 0;
+        folder.modseq += 1;
+    }
+
+    pub fn setFlagsExternal(self: *Server, mailbox: Mailbox, uid: u32, flags: u8) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const folder = self.box(mailbox);
+        const message = folder.find(uid) orelse return error.UnknownFixtureUid;
+        if (message.flags == flags) return;
+        folder.modseq += 1;
+        message.flags = flags;
+        message.modseq = folder.modseq;
     }
 
     pub const EpochMember = struct { uid: u32, body: []const u8, flags: u8 = 0 };
@@ -114,7 +141,8 @@ pub const Server = struct {
         for (members, 0..) |member, index| {
             if (member.uid == 0 or member.uid == std.math.maxInt(u32) or replacement.find(member.uid) != null) return error.InvalidFixtureUid;
             if (member.body.len > 4096) return error.FixtureBodyTooLarge;
-            replacement.messages[index] = .{ .uid = member.uid, .flags = member.flags, .len = member.body.len };
+            replacement.modseq += 1;
+            replacement.messages[index] = .{ .uid = member.uid, .flags = member.flags, .modseq = replacement.modseq, .len = member.body.len };
             @memcpy(replacement.messages[index].bytes[0..member.body.len], member.body);
             replacement.next_uid = @max(replacement.next_uid, member.uid + 1);
         }
@@ -172,13 +200,16 @@ pub const Server = struct {
             const tag = tag_buffer[0..split];
             const command = line[split + 1 ..];
             if (mem.eql(u8, command, "CAPABILITY")) {
-                try w.writeAll("* CAPABILITY IMAP4rev1 UIDPLUS\r\n");
+                try w.print("* CAPABILITY IMAP4rev1 UIDPLUS{s}\r\n", .{if (self.condstore.load(.acquire)) " CONDSTORE" else ""});
             } else if (mem.startsWith(u8, command, "LIST ")) {
                 try w.writeAll("* LIST () \"/\" INBOX\r\n* LIST (\\Archive) \"/\" Archive\r\n* LIST (\\Trash) \"/\" Trash\r\n* LIST (\\Drafts) \"/\" Drafts\r\n* LIST (\\Sent) \"/\" Sent\r\n* LIST (\\Noselect) \"/\" Hidden\r\n");
             } else if (mem.startsWith(u8, command, "EXAMINE ") or mem.startsWith(u8, command, "SELECT ")) {
                 const readonly = mem.startsWith(u8, command, "EXAMINE ");
-                selected = try mailboxName(command[(mem.findScalar(u8, command, ' ') orelse unreachable) + 1 ..]);
+                const requested_modseq = mem.endsWith(u8, command, " (CONDSTORE)");
+                const folder_end = if (requested_modseq) command.len - " (CONDSTORE)".len else command.len;
+                selected = try mailboxName(command[(mem.findScalar(u8, command, ' ') orelse unreachable) + 1 .. folder_end]);
                 const copy = try self.snapshot(selected.?);
+                if (requested_modseq and self.condstore.load(.acquire)) try w.print("* OK [HIGHESTMODSEQ {d}] modseq\r\n", .{copy.modseq});
                 try w.print("* FLAGS (\\Seen \\Answered \\Flagged \\Draft \\Deleted)\r\n* {d} EXISTS\r\n* OK [UIDVALIDITY {d}] generation\r\n* OK [UIDNEXT {d}] next\r\n{s} OK [{s}] selected\r\n", .{ copy.count(), copy.validity, copy.next_uid, tag, if (readonly) "READ-ONLY" else "READ-WRITE" });
                 try w.flush();
                 continue;
@@ -186,6 +217,7 @@ pub const Server = struct {
                 const copy = try self.snapshot(selected orelse return error.NotSelected);
                 const criteria = command["UID SEARCH ".len..];
                 const all = mem.eql(u8, criteria, "ALL");
+                if (all and copy.count() == 0) _ = self.empty_searches.fetchAdd(1, .monotonic);
                 if (!all) {
                     _ = self.scoped_searches.fetchAdd(1, .monotonic);
                     if (self.reject_date_search.load(.acquire)) {
@@ -199,32 +231,73 @@ pub const Server = struct {
                 const a = scratch.allocator();
                 const since = if (mem.startsWith(u8, criteria, "SENTSINCE ")) try searchDate(a, criteria["SENTSINCE ".len..]) else null;
                 if (!all and since == null and !mem.eql(u8, criteria, "NOT HEADER Date \"\"")) return error.InvalidCommand;
-                try w.writeAll("* SEARCH");
+                var matches: std.ArrayList(u32) = .empty;
                 for (copy.messages) |message| if (message.uid != 0) {
                     if (since) |floor| {
                         const date = (try mail_date.instant(a, message.bytes[0..message.len])) orelse continue;
                         if (mem.order(u8, date[0..10], floor) == .lt) continue;
                     } else if (!all and try mail_date.header(a, message.bytes[0..message.len]) != null) continue;
-                    try w.print(" {d}", .{message.uid});
+                    try matches.append(a, message.uid);
                 };
-                try w.writeAll("\r\n");
+                if (!(all and self.omit_all_search.load(.acquire)) and !(matches.items.len == 0 and self.omit_empty_search.load(.acquire))) {
+                    if (self.esearch.load(.acquire)) {
+                        try w.print("* ESEARCH (TAG \"{s}\") UID COUNT {d}", .{ tag, matches.items.len });
+                        if (matches.items.len != 0) {
+                            try w.writeAll(" ALL ");
+                            for (matches.items, 0..) |uid, index| {
+                                if (index != 0) try w.writeByte(',');
+                                try w.print("{d}", .{uid});
+                            }
+                        }
+                    } else {
+                        try w.writeAll("* SEARCH");
+                        for (matches.items) |uid| try w.print(" {d}", .{uid});
+                    }
+                    try w.writeAll("\r\n");
+                }
             } else if (mem.startsWith(u8, command, "UID FETCH ")) {
                 const args = command["UID FETCH ".len..];
-                const uid = try uidBeforeSpace(args);
-                if (self.fail_fetch_uid.load(.acquire) == uid) {
+                const set = args[0 .. mem.findScalar(u8, args, ' ') orelse return error.InvalidCommand];
+                const uid_only = mem.endsWith(u8, args, " (UID)");
+                if (uid_only) _ = self.uid_list_fetches.fetchAdd(1, .monotonic);
+                if (uid_only and self.omit_uid_list.load(.acquire)) {
+                    try w.print("{s} OK fixture\r\n", .{tag});
+                    try w.flush();
+                    continue;
+                }
+                const failing = self.fail_fetch_uid.load(.acquire);
+                if (failing != 0 and try inSet(set, failing)) {
                     self.fail_fetch_uid.store(0, .release);
                     return;
                 }
-                var copy = try self.snapshot(selected orelse return error.NotSelected);
-                if (copy.find(uid)) |message| {
-                    try w.print("* 1 FETCH (UID {d} FLAGS (", .{uid});
+                const body_requested = mem.find(u8, command, "BODY.PEEK[]") != null;
+                const date_requested = mem.find(u8, command, "BODY.PEEK[HEADER.FIELDS (DATE)]") != null;
+                const changed_since: ?u64 = if (mem.find(u8, command, "(CHANGEDSINCE ")) |start| blk: {
+                    const raw = command[start + "(CHANGEDSINCE ".len ..];
+                    const end = mem.findScalar(u8, raw, ')') orelse return error.InvalidCommand;
+                    _ = self.changed_fetches.fetchAdd(1, .monotonic);
+                    break :blk try std.fmt.parseInt(u64, raw[0..end], 10);
+                } else null;
+                if (changed_since != null and (!self.condstore.load(.acquire) or self.reject_changed_since.load(.acquire))) {
+                    try w.print("{s} BAD CHANGEDSINCE unsupported\r\n", .{tag});
+                    try w.flush();
+                    continue;
+                }
+                if (!body_requested and !date_requested) _ = self.flag_fetches.fetchAdd(1, .monotonic);
+                const copy = try self.snapshot(selected orelse return error.NotSelected);
+                for (copy.messages, 1..) |message, sequence| {
+                    if (message.uid == 0 or !try inSet(set, message.uid)) continue;
+                    if (changed_since) |floor| if (message.modseq <= floor) continue;
+                    if (!body_requested and !date_requested) _ = self.flag_messages.fetchAdd(1, .monotonic);
+                    try w.print("* {d} FETCH (UID {d} FLAGS (", .{ sequence, message.uid });
                     try writeFlags(w, message.flags);
                     try w.writeAll(")");
-                    if (mem.find(u8, command, "BODY.PEEK[]") != null) {
+                    if (changed_since != null) try w.print(" MODSEQ ({d})", .{message.modseq});
+                    if (body_requested) {
                         _ = self.body_reads.fetchAdd(1, .monotonic);
                         try w.print(" BODY[] {{{d}}}\r\n", .{message.len});
                         try w.writeAll(message.bytes[0..message.len]);
-                    } else if (mem.find(u8, command, "BODY.PEEK[HEADER.FIELDS (DATE)]") != null) {
+                    } else if (date_requested) {
                         _ = self.header_reads.fetchAdd(1, .monotonic);
                         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
                         defer scratch.deinit();
@@ -243,11 +316,17 @@ pub const Server = struct {
                 if (!adding and !mem.startsWith(u8, modifier, "-FLAGS.SILENT ")) return error.InvalidCommand;
                 const flags = try parseFlags(modifier);
                 try self.mutex.lock(self.io);
-                if (self.box(selected orelse {
+                const folder = self.box(selected orelse {
                     self.mutex.unlock(self.io);
                     return error.NotSelected;
-                }).find(uid)) |message| {
+                });
+                if (folder.find(uid)) |message| {
+                    const before = message.flags;
                     if (adding) message.flags |= flags else message.flags &= ~flags;
+                    if (message.flags != before) {
+                        folder.modseq += 1;
+                        message.modseq = folder.modseq;
+                    }
                 }
                 self.mutex.unlock(self.io);
                 _ = self.writes.fetchAdd(1, .monotonic);
@@ -291,7 +370,10 @@ pub const Server = struct {
                 const mailbox = selected orelse return error.NotSelected;
                 try self.mutex.lock(self.io);
                 if (self.box(mailbox).find(uid)) |message| {
-                    if ((message.flags & 16) != 0) message.uid = 0;
+                    if ((message.flags & 16) != 0) {
+                        message.uid = 0;
+                        self.box(mailbox).modseq += 1;
+                    }
                 }
                 self.mutex.unlock(self.io);
                 _ = self.writes.fetchAdd(1, .monotonic);
@@ -341,6 +423,18 @@ fn mailboxName(raw: []const u8) !Mailbox {
 
 fn uidBeforeSpace(raw: []const u8) !u32 {
     return std.fmt.parseInt(u32, raw[0 .. mem.findScalar(u8, raw, ' ') orelse raw.len], 10);
+}
+
+fn inSet(set: []const u8, uid: u32) !bool {
+    var parts = mem.splitScalar(u8, set, ',');
+    while (parts.next()) |part| {
+        if (mem.findScalar(u8, part, ':')) |colon| {
+            const first = try std.fmt.parseInt(u32, part[0..colon], 10);
+            const last = if (mem.eql(u8, part[colon + 1 ..], "*")) std.math.maxInt(u32) else try std.fmt.parseInt(u32, part[colon + 1 ..], 10);
+            if (uid >= @min(first, last) and uid <= @max(first, last)) return true;
+        } else if (try std.fmt.parseInt(u32, part, 10) == uid) return true;
+    }
+    return false;
 }
 
 const flag_names = [_][]const u8{ "\\Seen", "\\Answered", "\\Flagged", "\\Draft", "\\Deleted" };

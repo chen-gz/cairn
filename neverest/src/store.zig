@@ -257,7 +257,10 @@ pub const MailState = struct {
     found: bool = false,
     hydrated: bool = false,
     date: ?[]const u8 = null,
+    base_flags: ?Flags = null,
 };
+
+pub const FlagObservation = struct { handle: []const u8, flags: Flags };
 
 pub const EpochReport = struct {
     received: usize = 0,
@@ -400,12 +403,14 @@ pub const Owner = struct {
         defer lookup.close();
         if (!try lookup.next()) return error.CollectionNotDeclared;
         if (try lookup.optionalText(arena, 2) != null) return error.SyncRoundOpen;
-        if (try lookup.optionalBlob(arena, 0)) |held| {
+        const checkpoint_exists = if (try lookup.optionalBlob(arena, 0)) |held| blk: {
             if (held.len != 12) return error.InvalidCheckpoint;
             if (mem.readInt(u32, held[0..4], .little) != validity) return error.UidValidityChanged;
-        } else if (lookup.int(1) > 0) {
-            return error.MissingUidValidity;
-        }
+            break :blk true;
+        } else blk: {
+            if (lookup.int(1) > 0) return error.MissingUidValidity;
+            break :blk false;
+        };
         // A previous UIDVALIDITY rebuild may have left an out-of-scope
         // placement without a usable UID. When its Date enters coverage,
         // re-enumerate and prove the identity before any remote mutation.
@@ -414,9 +419,10 @@ pub const Owner = struct {
             defer held.close();
             while (try held.next()) if (store.scope.contains(try held.optionalText(arena, 0))) return error.ImapScopeRebuild;
         }
-        var checkpoint: [12]u8 = @splat(0);
-        mem.writeInt(u32, checkpoint[0..4], validity, .little);
-        try db.run("UPDATE sources SET checkpoint=?3 WHERE collection=?1 AND source=?2", &.{ values[0], values[1], .{ .blob = &checkpoint } });
+        if (!checkpoint_exists) {
+            const checkpoint = imapCheckpoint(validity, 0);
+            try db.run("UPDATE sources SET checkpoint=?3 WHERE collection=?1 AND source=?2", &.{ values[0], values[1], .{ .blob = &checkpoint } });
+        }
         try db.exec("UPDATE store_meta SET sync_version='sync-v1' WHERE id=1 AND sync_version IS NULL; COMMIT;");
     }
 
@@ -452,14 +458,19 @@ pub const Owner = struct {
         const db = try store.open(arena, false);
         defer db.close();
         const query = try db.prepare(
-            "SELECT b.handle,i.object IS NOT NULL AND b.base_object IS NOT NULL,s.date FROM bindings b JOIN items i ON i.id=b.item LEFT JOIN summary s ON s.item=i.id WHERE b.collection=?1 AND b.source=?2 AND b.base_present=1 AND substr(b.handle,1,1)<>char(1)",
+            "SELECT b.handle,i.object IS NOT NULL AND b.base_object IS NOT NULL,s.date,i.flags_known AND b.base_flags_known,b.base_marks,b.base_keywords FROM bindings b JOIN items i ON i.id=b.item LEFT JOIN summary s ON s.item=i.id WHERE b.collection=?1 AND b.source=?2 AND b.base_present=1 AND substr(b.handle,1,1)<>char(1)",
             &.{ .{ .text = try store.collectionId(arena, collection.source, collection.remote_id) }, .{ .text = try store.sourceId(arena, collection.source) } },
         );
         defer query.close();
         var result: std.StringHashMapUnmanaged(MailState) = .empty;
         while (try query.next()) {
             try Io.checkCancel(store.io);
-            try result.put(arena, try query.text(arena, 0), .{ .found = true, .hydrated = query.int(1) != 0, .date = try query.optionalText(arena, 2) });
+            try result.put(arena, try query.text(arena, 0), .{
+                .found = true,
+                .hydrated = query.int(1) != 0,
+                .date = try query.optionalText(arena, 2),
+                .base_flags = if (query.int(3) != 0) .{ .marks = query.int(4), .keywords = try query.text(arena, 5) } else null,
+            });
         }
         return result;
     }
@@ -484,6 +495,28 @@ pub const Owner = struct {
         const added = try applyMail(store, db, arena, id, source, remote, incoming, null, true);
         try db.exec("COMMIT;");
         return added;
+    }
+
+    /// Apply a completed batch of observed flags through the same three-way
+    /// merge as a single message. The owner holds the sync lock and the
+    /// transaction contains no network operations.
+    pub fn importFlags(self: Owner, arena: Allocator, collection: Collection, observations: []const FlagObservation) !void {
+        if (observations.len == 0) return;
+        if (collection.kind != .mail) return error.InvalidMessage;
+        const store = self.store;
+        const id = try store.collectionId(arena, collection.source, collection.remote_id);
+        const source = try store.sourceId(arena, collection.source);
+        const object_lock = try store.lock(arena, "objects.lock", .shared, false);
+        defer object_lock.close(store.io);
+        const db = try store.open(arena, true);
+        defer db.close();
+        try db.exec("BEGIN IMMEDIATE;");
+        errdefer db.rollback();
+        for (observations) |observation| {
+            try Io.checkCancel(store.io);
+            _ = try applyMail(store, db, arena, id, source, .{ .handle = observation.handle, .flags = &.{} }, observation.flags, null, true);
+        }
+        try db.exec("COMMIT;");
     }
 
     /// The caller holds objects.lock in shared mode across all staging and
@@ -782,10 +815,12 @@ pub const Owner = struct {
 
         var absent: std.ArrayList(i64) = .empty;
         const capped = store.policy.rules(collection.source).capped;
-        if (full and (!capped or explicit.len > 0)) {
-            var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        if (full) {
             try seen.ensureTotalCapacity(arena, @intCast(handles.len));
             for (handles) |handle| try seen.put(arena, handle, {});
+        }
+        if (full and (!capped or explicit.len > 0)) {
             var confirmed: std.StringHashMapUnmanaged(void) = .empty;
             try confirmed.ensureTotalCapacity(arena, @intCast(explicit.len));
             for (explicit) |handle| try confirmed.put(arena, handle, {});
@@ -811,6 +846,9 @@ pub const Owner = struct {
             try Io.checkCancel(store.io);
             if (try dropBinding(db, item, source)) removed += 1;
         }
+        if (full and mem.eql(u8, collection.source, "imap")) {
+            removed += try settleImapDuplicateShadows(store, db, arena, id, source, seen);
+        }
         if (reset_round) {
             try db.run(
                 "UPDATE sources SET checkpoint=?3,covered_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),covered_since=?4,covered_until=NULL," ++
@@ -826,6 +864,53 @@ pub const Owner = struct {
         return removed;
     }
 };
+
+/// Legacy IMAP copies can leave a synthetic duplicate binding alongside the
+/// actual placement. It has no wire UID and must never be sent back to the
+/// server. Retire it only after the complete listing confirms exactly one
+/// real peer with the same verified body and flags, and the shadow carries
+/// no queued edit, conflict, or other remote binding.
+fn settleImapDuplicateShadows(store: Store, db: Db, arena: Allocator, collection: []const u8, source: []const u8, live: std.StringHashMapUnmanaged(void)) !usize {
+    const Shadow = struct { item: i64, object: i64, flags: Flags };
+    var shadows: std.ArrayList(Shadow) = .empty;
+    {
+        const query = try db.prepare(
+            "SELECT i.id,i.object,i.marks,i.keywords FROM items i JOIN bindings b ON b.item=i.id " ++
+                "WHERE b.collection=?1 AND b.source=?2 AND substr(b.handle,1,5)=char(1)||'dup:' " ++
+                "AND i.deleted=0 AND i.object IS NOT NULL AND i.flags_known=1 AND i.conflicted=0 AND i.conflict_object IS NULL " ++
+                "AND b.base_present=1 AND b.base_object IS NULL AND b.shared_object=i.object AND b.base_flags_known=0 " ++
+                "AND b.conflicted=0 AND b.conflict_object IS NULL AND b.refusal IS NULL " ++
+                "AND NOT EXISTS(SELECT 1 FROM bindings other WHERE other.item=i.id AND other.source<>b.source) " ++
+                "AND NOT EXISTS(SELECT 1 FROM queue q WHERE q.collection=i.collection AND (CASE WHEN json_valid(q.payload) THEN json_extract(q.payload,'$.seq')=i.seq ELSE 1 END))",
+            &.{ .{ .text = collection }, .{ .text = source } },
+        );
+        defer query.close();
+        while (try query.next()) try shadows.append(arena, .{
+            .item = query.int(0),
+            .object = query.int(1),
+            .flags = .{ .marks = query.int(2), .keywords = try query.text(arena, 3) },
+        });
+    }
+    var settled: usize = 0;
+    for (shadows.items) |shadow| {
+        try Io.checkCancel(store.io);
+        const query = try db.prepare(
+            "SELECT b.handle,i.marks,i.keywords," ++
+                "i.flags_known=1 AND i.conflicted=0 AND b.conflicted=0 AND i.conflict_object IS NULL AND b.conflict_object IS NULL AND b.refusal IS NULL " ++
+                "AND b.base_object=i.object AND b.shared_object=i.object " ++
+                "FROM items i JOIN bindings b ON b.item=i.id WHERE i.collection=?1 AND b.source=?2 AND i.id<>?3 AND i.object=?4 " ++
+                "AND i.deleted=0 AND b.base_present=1 AND substr(b.handle,1,1)<>char(1) LIMIT 2",
+            &.{ .{ .text = collection }, .{ .text = source }, .{ .integer = shadow.item }, .{ .integer = shadow.object } },
+        );
+        defer query.close();
+        if (!try query.next()) continue;
+        const handle = try query.text(arena, 0);
+        const flags: Flags = .{ .marks = query.int(1), .keywords = try query.text(arena, 2) };
+        if (query.int(3) == 0 or !shadow.flags.eql(flags) or !live.contains(handle) or try query.next()) continue;
+        if (try dropBinding(db, shadow.item, source)) settled += 1;
+    }
+    return settled;
+}
 
 pub const BodyBases = struct {
     current: i64,
@@ -941,6 +1026,10 @@ pub const Flags = struct {
     marks: i64,
     keywords: []const u8,
 
+    pub fn eql(self: Flags, other: Flags) bool {
+        return self.marks == other.marks and mem.eql(u8, self.keywords, other.keywords);
+    }
+
     pub fn encode(arena: Allocator, raw: []const []const u8) !Flags {
         const flags = try himalaya.mail.flagsSorted(arena, raw);
         const system = [_][]const u8{ "\\Seen", "\\Answered", "\\Flagged", "\\Draft", "\\Deleted" };
@@ -974,6 +1063,13 @@ pub const Flags = struct {
         return encode(arena, merged.items);
     }
 };
+
+pub fn imapCheckpoint(validity: u32, modseq: u64) [12]u8 {
+    var checkpoint: [12]u8 = undefined;
+    mem.writeInt(u32, checkpoint[0..4], validity, .little);
+    mem.writeInt(u64, checkpoint[4..12], modseq, .little);
+    return checkpoint;
+}
 
 pub fn publishBody(store: Store, db: Db, arena: Allocator, body: []const u8, name: []const u8) !i64 {
     const producer: himalaya.Client = .{ .io = store.io, .root = store.root, .account = store.account };

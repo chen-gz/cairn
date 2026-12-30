@@ -1039,6 +1039,134 @@ fn runNativeNamedSourcesTest(gpa: Allocator, arena: Allocator, io: Io, root: []c
     pass("named Neverest sources share one configuration and store, preserve independent IDs and policies, route submissions and safely move across endpoints");
 }
 
+fn runNativeImapSearchTest(gpa: Allocator, arena: Allocator, io: Io, root: []const u8) !void {
+    var remote = try fake_imap_write.Server.init(io);
+    defer remote.deinit();
+    remote.omit_empty_search.store(true, .release);
+    var task = try Io.concurrent(io, fake_imap_write.Server.serve, .{&remote});
+    defer task.cancel(io) catch {};
+    var fixture = try Fixture.init(arena, io, root);
+    defer fixture.deinit();
+    const name = "native-search";
+    try fixture.write("config/cairn/himalaya/config.toml", try std.fmt.allocPrint(arena,
+        \\[accounts.native-search]
+        \\pimdir.root = {s}
+        \\imap.server = "imap://127.0.0.1:{d}"
+        \\imap.starttls = false
+        \\imap.sasl.plain.username = "fixture@example.invalid"
+        \\imap.sasl.plain.password.raw = "fake-password"
+        \\
+    , .{ try std.json.Stringify.valueAlloc(arena, fixture.store, .{}), remote.port() }));
+    const config = try native_neverest.Config.load(arena, io, &.{}, try fixture.path("home"), try fixture.path("config"));
+    const producer = try config.client(arena, io, name);
+    const initialized = try native_neverest.sync(gpa, arena, io, config, name, .{});
+    try check(initialized.pull.received == 2 and remote.empty_searches.load(.acquire) == 0, "a confirmed empty mailbox completes without sending a SEARCH command that the server may omit");
+    const scoped = try scopeConfig(arena, config, name, "2026-12-30T00:00:00Z");
+    _ = try native_neverest.imap.pullInbox(gpa, arena, io, scoped, name);
+    try check((try producer.envelopes(arena, "inbox", 10, 0)).len == 2, "missing optional date-search response falls back safely without discarding undated messages");
+    remote.esearch.store(true, .release);
+    const extended = try native_neverest.imap.pullInbox(gpa, arena, io, config, name);
+    try check(extended.updated == 2 and extended.removed == 0, "extended UID SEARCH results enumerate the same two bindings");
+    remote.omit_all_search.store(true, .release);
+    const fallback = try native_neverest.imap.pullInbox(gpa, arena, io, config, name);
+    try check(fallback.updated == 2 and remote.uid_list_fetches.load(.acquire) == 1, "a nonempty mailbox with no SEARCH result falls back to a verified UID listing");
+    remote.omit_uid_list.store(true, .release);
+    if (native_neverest.imap.pullInbox(gpa, arena, io, config, name)) |_| return error.TestFailed else |err| try check(err == error.MissingSearchResponse, "an incomplete fallback listing must fail instead of authorizing deletions");
+    try check((try producer.envelopes(arena, "inbox", 10, 0)).len == 2, "failed enumeration leaves existing messages intact");
+    remote.omit_uid_list.store(false, .release);
+    remote.omit_all_search.store(false, .release);
+
+    // Reproduce legacy duplicate shadow bindings. Both share their exact
+    // bodies with real remote placements; only one has matching local flags.
+    {
+        const db = try Db.open(io, arena, fixture.database, true);
+        defer db.close();
+        try db.exec("BEGIN IMMEDIATE;");
+        errdefer db.rollback();
+        for ([_][]const u8{ "native-first@example.invalid", "native-second@example.invalid" }, [_]i64{ 0, 4 }) |link, marks| {
+            const seq = try scalarInt(db, "SELECT next_seq FROM store_meta WHERE id=1");
+            try db.exec("UPDATE store_meta SET next_seq=next_seq+1 WHERE id=1");
+            const shadow_link = try std.fmt.allocPrint(arena, "dup:{s}#legacy-shadow", .{link});
+            try db.run("INSERT INTO items(collection,link_id,seq,flags_known,marks,keywords,object,sort_key,level) SELECT collection,?1,?2,1,?3,keywords,object,sort_key,level FROM items WHERE collection='native-search/imap/INBOX' AND link_id=?4", &.{ .{ .text = shadow_link }, .{ .integer = seq }, .{ .integer = marks }, .{ .text = link } });
+            const item = db.lastRow();
+            try db.run("INSERT INTO bindings(item,collection,source,handle,base_present,base_flags_known,shared_object) SELECT id,collection,'native-search/imap',char(1)||?1,1,0,object FROM items WHERE id=?2", &.{ .{ .text = shadow_link }, .{ .integer = item } });
+            try db.run("UPDATE objects SET refcount=refcount+2 WHERE id=(SELECT object FROM items WHERE id=?1)", &.{.{ .integer = item }});
+        }
+        try db.exec("COMMIT;");
+    }
+    const reconciled = try native_neverest.sync(gpa, arena, io, config, name, .{});
+    try check(reconciled.push.pending == 1 and remote.writes.load(.acquire) == 0, "an agreeing synthetic duplicate settles locally while the divergent shadow remains pending");
+    {
+        const db = try Db.open(io, arena, fixture.database, false);
+        defer db.close();
+        try check(try scalarInt(db, "SELECT count(*) FROM items WHERE link_id='dup:native-first@example.invalid#legacy-shadow' AND deleted=1 AND retained_at IS NOT NULL AND object IS NOT NULL AND NOT EXISTS(SELECT 1 FROM bindings WHERE item=items.id)") == 1, "the resolved shadow retains its body and retires only its synthetic binding");
+        try check(try scalarInt(db, "SELECT count(*) FROM items i JOIN bindings b ON b.item=i.id WHERE i.link_id='dup:native-second@example.invalid#legacy-shadow' AND i.deleted=0 AND i.marks=4 AND b.owes=1") == 1, "a shadow whose flags disagree with its real peer is not automatically discarded");
+        try check(try scalarInt(db, "SELECT count(*) FROM objects o WHERE refcount<>(SELECT count(*) FROM items WHERE object=o.id)+(SELECT count(*) FROM items WHERE conflict_object=o.id)+(SELECT count(*) FROM bindings WHERE base_object=o.id)+(SELECT count(*) FROM bindings WHERE shared_object=o.id)+(SELECT count(*) FROM bindings WHERE conflict_object=o.id)+(SELECT count(*) FROM queue WHERE object=o.id)") == 0, "duplicate retirement keeps exact object reference counts");
+    }
+    pass("IMAP handles empty and extended searches, verifies fallback membership, preserves data after failed listings, and safely settles legacy duplicate shadows");
+}
+
+fn runNativeImapFlagsTest(gpa: Allocator, arena: Allocator, io: Io, root: []const u8) !void {
+    var remote = try fake_imap_write.Server.init(io);
+    defer remote.deinit();
+    var task = try Io.concurrent(io, fake_imap_write.Server.serve, .{&remote});
+    defer task.cancel(io) catch {};
+    var fixture = try Fixture.init(arena, io, root);
+    defer fixture.deinit();
+    const name = "native-flags";
+    try fixture.write("config/cairn/himalaya/config.toml", try std.fmt.allocPrint(arena,
+        \\[accounts.native-flags]
+        \\pimdir.root = {s}
+        \\imap.server = "imap://127.0.0.1:{d}"
+        \\imap.starttls = false
+        \\imap.sasl.plain.username = "fixture@example.invalid"
+        \\imap.sasl.plain.password.raw = "fake-password"
+        \\
+    , .{ try std.json.Stringify.valueAlloc(arena, fixture.store, .{}), remote.port() }));
+    const config = try native_neverest.Config.load(arena, io, &.{}, try fixture.path("home"), try fixture.path("config"));
+    const producer = try config.client(arena, io, name);
+    for (0..10) |index| {
+        _ = try remote.deliverExternal(.inbox, try std.fmt.allocPrint(arena, "From: fixture@example.invalid\r\nMessage-ID: <flags-{d}@example.invalid>\r\nSubject: Flags {d}\r\n\r\nBody\r\n", .{ index, index }));
+    }
+    const first = try native_neverest.imap.pullInbox(gpa, arena, io, config, name);
+    try check(first.received == 12 and remote.body_reads.load(.acquire) == 12, "first synchronization hydrates the twelve new messages");
+    const first_seq = try gmailSequence(producer, arena, "inbox", "Native first");
+    _ = try producer.flag(arena, "inbox", &.{first_seq}, &.{"Flagged"}, .add);
+    const pending = try queueSnapshot(&fixture, 1);
+    try remote.setFlagsExternal(.inbox, 2, 1);
+    const batch = try native_neverest.imap.pullInbox(gpa, arena, io, config, name);
+    try check(batch.received == 0 and batch.updated == 12 and remote.flag_fetches.load(.acquire) == 1 and remote.flag_messages.load(.acquire) == 12 and remote.body_reads.load(.acquire) == 12, "one UID FETCH command refreshes twelve known messages without re-downloading any MIME bodies");
+    for (try producer.envelopes(arena, "inbox", 20, 0)) |row| if (mem.eql(u8, row.subject, "Native second")) try check(hasFlag(row.flags, "\\Seen"), "batched flags reconcile a remote read state");
+    try check(mem.eql(u8, pending, try queueSnapshot(&fixture, 1)), "batched receive leaves the producer queue untouched");
+
+    remote.condstore.store(true, .release);
+    _ = try native_neverest.imap.pullInbox(gpa, arena, io, config, name);
+    const full_count = remote.flag_fetches.load(.acquire);
+    const unchanged = try native_neverest.imap.pullInbox(gpa, arena, io, config, name);
+    try check(unchanged.updated == 0 and remote.flag_fetches.load(.acquire) == full_count, "unchanged HIGHESTMODSEQ avoids all message flag requests");
+    try remote.setFlagsExternal(.inbox, 2, 5);
+    try remote.removeExternal(.inbox, 3);
+    _ = try remote.deliverExternal(.inbox, "From: fixture@example.invalid\r\nMessage-ID: <flags-new@example.invalid>\r\nSubject: Flags new\r\n\r\nBody\r\n");
+    const observed_before = remote.flag_messages.load(.acquire);
+    const delta = try native_neverest.imap.pullInbox(gpa, arena, io, config, name);
+    try check(delta.received == 1 and delta.updated == 1 and delta.removed == 1 and remote.changed_fetches.load(.acquire) == 1 and remote.flag_fetches.load(.acquire) == full_count + 1 and remote.flag_messages.load(.acquire) == observed_before + 2, "CONDSTORE uses one changed-since command, sees a remote flag change, hydrates new mail and retires a missing UID");
+    try check(mem.eql(u8, pending, try queueSnapshot(&fixture, 1)), "CONDSTORE receive still preserves a pending local flag");
+    for (try producer.envelopes(arena, "inbox", 20, 0)) |row| if (mem.eql(u8, row.subject, "Native second")) try check(hasFlag(row.flags, "\\Seen") and hasFlag(row.flags, "\\Flagged"), "CONDSTORE imports the changed flags");
+
+    try remote.setFlagsExternal(.inbox, 2, 0);
+    remote.reject_changed_since.store(true, .release);
+    const fallback = try native_neverest.imap.pullInbox(gpa, arena, io, config, name);
+    try check(fallback.updated == 12 and remote.changed_fetches.load(.acquire) == 2 and remote.flag_fetches.load(.acquire) == full_count + 2, "a server refusing CHANGEDSINCE falls back to a batched flag listing");
+    const db = try Db.open(io, arena, fixture.database, false);
+    defer db.close();
+    const checkpoint = try db.prepare("SELECT checkpoint FROM sources WHERE collection='native-flags/imap/INBOX'", &.{});
+    defer checkpoint.close();
+    try check(try checkpoint.next(), "IMAP source checkpoint exists");
+    const cursor = try checkpoint.optionalBlob(arena, 0) orelse return error.TestFailed;
+    try check(mem.readInt(u64, cursor[4..12], .little) == 0, "rejected incremental support cannot publish an optimistic modseq");
+    pass("native IMAP batches known flags and uses CONDSTORE checkpoints for changed UIDs while preserving pending actions and reconciling deletion");
+}
+
 fn runNativeImapEpochTest(gpa: Allocator, arena: Allocator, io: Io, root: []const u8) !void {
     var remote = try fake_imap_write.Server.init(io);
     defer remote.deinit();
@@ -2971,6 +3099,8 @@ fn runNativeTests(gpa: Allocator, arena: Allocator, io: Io, root: []const u8, ne
     const imap_scope_root = try std.fs.path.join(arena, &.{ root, "native-imap-scope" });
     const http_scope_root = try std.fs.path.join(arena, &.{ root, "native-http-scope" });
     const named_root = try std.fs.path.join(arena, &.{ root, "native-named-sources" });
+    const flags_root = try std.fs.path.join(arena, &.{ root, "native-imap-flags" });
+    const search_root = try std.fs.path.join(arena, &.{ root, "native-imap-search" });
     const google_root = try std.fs.path.join(arena, &.{ root, "native-neverest-google" });
     const dav_root = try std.fs.path.join(arena, &.{ root, "native-neverest-dav" });
     const epoch_root = try std.fs.path.join(arena, &.{ root, "native-neverest-epoch" });
@@ -2986,6 +3116,8 @@ fn runNativeTests(gpa: Allocator, arena: Allocator, io: Io, root: []const u8, ne
     try Io.Dir.createDirAbsolute(io, imap_scope_root, private_dir);
     try Io.Dir.createDirAbsolute(io, http_scope_root, private_dir);
     try Io.Dir.createDirAbsolute(io, named_root, private_dir);
+    try Io.Dir.createDirAbsolute(io, flags_root, private_dir);
+    try Io.Dir.createDirAbsolute(io, search_root, private_dir);
     try Io.Dir.createDirAbsolute(io, google_root, private_dir);
     try Io.Dir.createDirAbsolute(io, dav_root, private_dir);
     try Io.Dir.createDirAbsolute(io, epoch_root, private_dir);
@@ -2997,6 +3129,8 @@ fn runNativeTests(gpa: Allocator, arena: Allocator, io: Io, root: []const u8, ne
     try runNativeFullTest(gpa, arena, io, native_full_root);
     try runNativeImapScopeTest(gpa, arena, io, imap_scope_root, neverest_cli);
     try runNativeNamedSourcesTest(gpa, arena, io, named_root, neverest_cli, server);
+    try runNativeImapFlagsTest(gpa, arena, io, flags_root);
+    try runNativeImapSearchTest(gpa, arena, io, search_root);
     try runNativeImapEpochTest(gpa, arena, io, epoch_root);
     try runNativeSmtpTest(gpa, arena, io, smtp_root);
     try runNativeGraphTest(gpa, arena, io, graph_root);
